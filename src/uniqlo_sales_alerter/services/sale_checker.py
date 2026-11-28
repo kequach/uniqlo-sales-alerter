@@ -30,9 +30,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_STATE_PATH = Path(
-    os.environ.get("STATE_FILE", Path.cwd() / ".seen_variants.json"),
-)
+STATE_FILE_ENV = "STATE_FILE"
+_DEFAULT_STATE_NAME = ".seen_variants.json"
 
 _REASON_CONFIG_MAP: dict[str, ChangeReason] = {
     "new": ChangeReason.NEW,
@@ -41,6 +40,11 @@ _REASON_CONFIG_MAP: dict[str, ChangeReason] = {
     "price_drop": ChangeReason.PRICE_DROP,
     "price_rise": ChangeReason.PRICE_RISE,
 }
+
+
+def default_state_path() -> Path:
+    """Location of the seen-variant state file: ``$STATE_FILE`` or ``./.seen_variants.json``."""
+    return Path(os.environ.get(STATE_FILE_ENV) or Path.cwd() / _DEFAULT_STATE_NAME)
 
 
 def _has_notify_reason(item: SaleItem, notify_reasons: frozenset[ChangeReason]) -> bool:
@@ -70,13 +74,20 @@ def _index_watched(
 
 
 class SaleChecker:
-    """Runs sale checks: fetch, filter, verify stock, classify changes, persist."""
+    """Runs sale checks: fetch, filter, verify stock, classify changes, persist.
+
+    *catch_up* controls the ``all_then_new`` catch-up batch (every matching
+    deal sent once, on the first check).  The runtime passes ``False`` when
+    it rebuilds the checker after a config reload, so the batch is sent
+    once per process rather than after every settings change.
+    """
 
     def __init__(
         self,
         config: AppConfig,
         *,
         state_file: Path | None = None,
+        catch_up: bool = True,
     ) -> None:
         self._config = config
         self._client = UniqloClient(config)
@@ -97,7 +108,7 @@ class SaleChecker:
             _REASON_CONFIG_MAP[name] for name in notifications.alert_reasons
         )
         self._state = SeenVariantStore(
-            state_file or _DEFAULT_STATE_PATH,
+            state_file or default_state_path(),
             suppress_low_stock=notifications.suppress_low_stock_alerts,
             low_stock_threshold=notifications.low_stock_threshold,
             retention_days=notifications.state_retention_days,
@@ -110,7 +121,7 @@ class SaleChecker:
         # ``notify_on`` only decides what gets dispatched: for
         # ``all_then_new`` the first check sends every matching deal as a
         # catch-up batch.
-        self._catch_up_pending = notifications.notify_on == "all_then_new"
+        self.catch_up_pending = catch_up and notifications.notify_on == "all_then_new"
 
         self._stock_verifier = StockVerifier(self._client, config, self._watched_by_product)
 
@@ -158,8 +169,8 @@ class SaleChecker:
         suppressed low-stock has no persistable keys and stays silent,
         exactly as it would in steady state.
         """
-        if self._catch_up_pending:
-            self._catch_up_pending = False
+        if self.catch_up_pending:
+            self.catch_up_pending = False
             return [item for item in matching if self._state.current_variant_keys(item)]
         return [item for item in matching if _has_notify_reason(item, self._notify_reasons)]
 

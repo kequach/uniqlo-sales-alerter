@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import textwrap
+from datetime import time
 from pathlib import Path
 from typing import get_args
 
@@ -14,10 +15,12 @@ from uniqlo_sales_alerter.config import (
     SUPPORTED_COUNTRIES,
     AppConfig,
     ListingSource,
+    QuietHoursConfig,
     WatchedVariant,
     _coerce,
     _config_from_env,
     _deep_merge,
+    config_path,
     load_config,
     parse_uniqlo_url,
     save_config,
@@ -407,6 +410,7 @@ class TestScheduledChecks:
         pytest.param([480], ["08:00"], id="yaml_sexagesimal_int"),
         pytest.param(["12:00", " 18:30 "], ["12:00", "18:30"], id="strings_trimmed"),
         pytest.param(["", "07:15"], ["07:15"], id="blank_skipped"),
+        pytest.param(["8:00", "08:00", "18:30"], ["08:00", "18:30"], id="padded_and_deduped"),
     ])
     def test_normalised(self, raw, expected):
         cfg = AppConfig.model_validate({"uniqlo": {"scheduled_checks": raw}})
@@ -429,6 +433,29 @@ class TestQuietHoursValidation:
     def test_invalid_time_rejected(self, field):
         with pytest.raises(ValidationError):
             AppConfig.model_validate({"quiet_hours": {field: "1am"}})
+
+    def test_unquoted_yaml_times_are_accepted(self, tmp_path: Path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("quiet_hours:\n  start: 1:00\n  end: 7:30\n")
+        quiet = load_config(config_file, apply_env_overrides=False).quiet_hours
+        assert (quiet.start, quiet.end) == ("01:00", "07:30")
+
+
+class TestQuietHoursIsActive:
+    @pytest.mark.parametrize("start,end,moment,expected", [
+        pytest.param("01:00", "08:00", time(3, 0), True, id="inside"),
+        pytest.param("01:00", "08:00", time(8, 0), False, id="end_is_exclusive"),
+        pytest.param("01:00", "08:00", time(0, 59), False, id="before_start"),
+        pytest.param("23:00", "06:00", time(23, 30), True, id="wraps_midnight_late"),
+        pytest.param("23:00", "06:00", time(5, 59), True, id="wraps_midnight_early"),
+        pytest.param("23:00", "06:00", time(12, 0), False, id="wraps_midnight_outside"),
+    ])
+    def test_window(self, start, end, moment, expected):
+        quiet = QuietHoursConfig(enabled=True, start=start, end=end)
+        assert quiet.is_active(moment) is expected
+
+    def test_disabled_is_never_active(self):
+        assert QuietHoursConfig(enabled=False).is_active(time(3, 0)) is False
 
 
 class TestSaveConfig:
@@ -496,3 +523,58 @@ class TestSaveConfig:
         path = tmp_path / "config.yaml"
         save_config(AppConfig.model_validate({"filters": {"watched_urls": [_WATCH_URL]}}), path)
         assert "watched_urls" not in path.read_text(encoding="utf-8")
+
+    def test_env_placeholders_survive_a_save(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """``${VAR}`` secrets stay placeholders on disk instead of being written in plain text."""
+        monkeypatch.setenv("TEST_BOT_TOKEN", "secret-token")
+        monkeypatch.setenv("TEST_SMTP_PORT", "465")
+        path = tmp_path / "config.yaml"
+        path.write_text(textwrap.dedent("""\
+            notifications:
+              channels:
+                telegram:
+                  bot_token: "${TEST_BOT_TOKEN}"
+                email:
+                  smtp_port: ${TEST_SMTP_PORT}
+        """), encoding="utf-8")
+
+        cfg = load_config(path, apply_env_overrides=False)
+        assert cfg.notifications.channels.telegram.bot_token == "secret-token"
+        cfg.filters.min_sale_percentage = 20
+        save_config(cfg, path)
+
+        text = path.read_text(encoding="utf-8")
+        assert "${TEST_BOT_TOKEN}" in text and "secret-token" not in text
+        assert "${TEST_SMTP_PORT}" in text
+        assert "min_sale_percentage: 20" in text
+
+    def test_changed_value_replaces_placeholder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setenv("TEST_BOT_TOKEN", "old-token")
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            'notifications:\n  channels:\n    telegram:\n      bot_token: "${TEST_BOT_TOKEN}"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(path, apply_env_overrides=False)
+        cfg.notifications.channels.telegram.bot_token = "new-token"
+        save_config(cfg, path)
+        assert "new-token" in path.read_text(encoding="utf-8")
+
+
+class TestConfigFileLocation:
+    def test_defaults_follow_config_file_env(self, isolated_paths):
+        """``$CONFIG_FILE`` (set per test by conftest) is the default load/save target."""
+        assert config_path() == isolated_paths.config_file
+        save_config(AppConfig.model_validate({"uniqlo": {"country": "fr/fr"}}))
+        assert isolated_paths.config_file.exists()
+        assert load_config(apply_env_overrides=False).uniqlo.country == "fr/fr"
+
+    def test_non_mapping_yaml_is_rejected(self, tmp_path: Path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("- just\n- a list\n")
+        with pytest.raises(ValueError, match="YAML mapping"):
+            load_config(config_file)

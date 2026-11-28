@@ -1,74 +1,92 @@
-"""FastAPI REST endpoints."""
+"""FastAPI REST endpoints and browser-friendly action links."""
 
 from __future__ import annotations
 
+import copy
 import html
+import logging
+from string import Template
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
+from pydantic import ValidationError
 
+from uniqlo_sales_alerter.config import (
+    AppConfig,
+    IgnoredProduct,
+    WatchedVariant,
+    parse_uniqlo_url,
+)
 from uniqlo_sales_alerter.models.products import SaleCheckResult, SaleItem
+from uniqlo_sales_alerter.runtime import ConfigMutation, Runtime
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1")
 actions_router = APIRouter(prefix="/actions")
 
-
-def _get_app_state(request: Request):
-    """FastAPI dependency — extracts the application state set during lifespan."""
-    return request.app.state.app_state
-
-_NO_RESULT = HTTPException(
-    status_code=503, detail="No sale check has been run yet",
+REDACTED = "***"
+_SECRET_PATHS: tuple[tuple[str, ...], ...] = (
+    ("notifications", "channels", "telegram", "bot_token"),
+    ("notifications", "channels", "email", "smtp_password"),
 )
 
-_SECRET_PATHS: list[list[str]] = [
-    ["notifications", "channels", "telegram", "bot_token"],
-    ["notifications", "channels", "email", "smtp_password"],
-]
+
+def get_runtime(request: Request) -> Runtime:
+    """FastAPI dependency — the :class:`Runtime` created during lifespan."""
+    return request.app.state.runtime
 
 
-def _walk_dict(data: dict, path: list[str]) -> tuple[dict, str]:
-    """Traverse *data* along *path* and return ``(parent_dict, leaf_key)``."""
+# ---------------------------------------------------------------------------
+# Secret redaction
+# ---------------------------------------------------------------------------
+
+
+def _walk(data: dict[str, Any], path: tuple[str, ...]) -> tuple[dict[str, Any], str]:
+    """Return ``(parent_dict, leaf_key)`` for *path* in *data*."""
     node = data
     for segment in path[:-1]:
         node = node.get(segment, {})
     return node, path[-1]
 
 
-def _redact_secrets(data: dict[str, Any]) -> dict[str, Any]:
-    """Replace secret values with ``'***'`` for safe external display."""
-    import copy
+def redact_secrets(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a config dump with secrets replaced by ``"***"``."""
     redacted = copy.deepcopy(data)
     for path in _SECRET_PATHS:
-        node, key = _walk_dict(redacted, path)
+        node, key = _walk(redacted, path)
         if node.get(key):
-            node[key] = "***"
+            node[key] = REDACTED
     return redacted
 
 
-def _restore_secrets(body: dict[str, Any], current: object) -> None:
-    """Replace ``'***'`` placeholders in *body* with real values from *current*."""
+def _restore_secrets(body: dict[str, Any], current: AppConfig) -> None:
+    """Replace ``"***"`` placeholders in *body* with the real values from *current*."""
+    current_data = current.model_dump()
     for path in _SECRET_PATHS:
-        node, key = _walk_dict(body, path)
-        if node.get(key) == "***":
-            src: Any = current
-            for segment in path:
-                src = getattr(src, segment, "")
-            node[key] = src
+        node, key = _walk(body, path)
+        if node.get(key) == REDACTED:
+            source, source_key = _walk(current_data, path)
+            node[key] = source.get(source_key, "")
 
 
-def _latest_result(app_state) -> SaleCheckResult:
-    """Extract the latest sale-check result, or raise 503."""
-    result = app_state.sale_checker.last_result
+# ---------------------------------------------------------------------------
+# REST API
+# ---------------------------------------------------------------------------
+
+
+def _latest_result(runtime: Runtime) -> SaleCheckResult:
+    """The latest sale-check result, or HTTP 503 before the first check."""
+    result = runtime.last_result
     if result is None:
-        raise _NO_RESULT
+        raise HTTPException(status_code=503, detail="No sale check has been run yet")
     return result
 
 
 @router.get("/sales", response_model=SaleCheckResult)
 async def get_sales(
-    app_state=Depends(_get_app_state),
+    runtime: Runtime = Depends(get_runtime),
     gender: str | None = Query(
         None, description="Filter by gender (men/women/unisex)",
     ),
@@ -77,134 +95,53 @@ async def get_sales(
     ),
 ) -> SaleCheckResult:
     """Return the latest cached sale-check results, optionally filtered."""
-    result = _latest_result(app_state)
+    result = _latest_result(runtime)
     deals = result.matching_deals
 
     if gender is not None:
-        gender_upper = gender.upper()
-        deals = [
-            deal for deal in deals
-            if deal.gender.upper() in (gender_upper, "UNISEX")
-        ]
+        wanted = {gender.upper(), "UNISEX"}
+        deals = [deal for deal in deals if deal.gender.upper() in wanted]
     if min_discount is not None:
         deals = [deal for deal in deals if deal.discount_percentage >= min_discount]
 
     deal_ids = {deal.product_id for deal in deals}
-    return SaleCheckResult(
-        checked_at=result.checked_at,
-        total_products_scanned=result.total_products_scanned,
-        total_on_sale=result.total_on_sale,
-        matching_deals=deals,
-        new_deals=[
-            deal for deal in result.new_deals if deal.product_id in deal_ids
-        ],
-    )
+    return result.model_copy(update={
+        "matching_deals": deals,
+        "new_deals": [deal for deal in result.new_deals if deal.product_id in deal_ids],
+    })
 
 
 @router.post("/sales/check", response_model=SaleCheckResult)
-async def trigger_check(app_state=Depends(_get_app_state)) -> SaleCheckResult:
-    """Trigger an immediate sale check."""
-    from uniqlo_sales_alerter.main import run_sale_check
-
-    return await run_sale_check(app_state)
+async def trigger_check(runtime: Runtime = Depends(get_runtime)) -> SaleCheckResult:
+    """Run a sale check now (dispatching notifications) and return its result."""
+    return await runtime.run_check()
 
 
 @router.get("/products/{product_id}", response_model=SaleItem)
-async def get_product(product_id: str, app_state=Depends(_get_app_state)) -> SaleItem:
+async def get_product(product_id: str, runtime: Runtime = Depends(get_runtime)) -> SaleItem:
     """Look up a specific product in the latest results."""
-    result = _latest_result(app_state)
+    result = _latest_result(runtime)
     for deal in result.matching_deals:
         if deal.product_id == product_id:
             return deal
     raise HTTPException(
-        status_code=404,
-        detail=f"Product {product_id} not found in current deals",
+        status_code=404, detail=f"Product {product_id} not found in current deals",
     )
 
 
-@router.get("/config")
-async def get_config(app_state=Depends(_get_app_state)) -> dict[str, Any]:
-    """Return the active configuration (secrets are redacted)."""
-    return _redact_secrets(app_state.config.model_dump())
-
-
-@router.put("/config")
-async def update_config(
-    request: Request,
-    app_state=Depends(_get_app_state),
-    body: dict[str, Any] = Body(...),
-) -> dict[str, Any]:
-    """Validate, persist, and reload configuration."""
-    from pydantic import ValidationError
-
-    from uniqlo_sales_alerter.config import AppConfig, save_config
-    from uniqlo_sales_alerter.main import reload_config
-
-    _restore_secrets(body, app_state.config)
-
-    try:
-        config = AppConfig.model_validate(body)
-    except ValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    save_config(config)
-
-    try:
-        await reload_config(request.app)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Config saved but reload failed: {exc}",
-        ) from exc
-
-    return {
-        "status": "ok",
-        "message": "Configuration saved and reloaded",
-        "config": _redact_secrets(config.model_dump()),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Browser action endpoints (GET for link compatibility)
-# ---------------------------------------------------------------------------
-
-def _action_page(title: str, body: str) -> HTMLResponse:
-    """Return a minimal styled confirmation page (*body* is pre-escaped)."""
-    safe_title = html.escape(title)
-    page = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{safe_title}</title>
-<style>
-body{{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;
-background:#f2f2f2;display:flex;align-items:center;justify-content:center;
-min-height:100vh;margin:0;color:#333}}
-.card{{background:#fff;border-radius:6px;padding:40px 48px;text-align:center;
-box-shadow:0 2px 12px rgba(0,0,0,.08);max-width:460px}}
-h1{{color:#ED1D24;font-size:1.3rem;margin-bottom:12px}}
-p{{color:#555;font-size:.95rem;line-height:1.5}}
-</style></head><body><div class="card">
-<h1>{safe_title}</h1><p>{body}</p>
-<p style="margin-top:18px;font-size:.8rem;color:#999">
-You can close this tab.</p>
-</div></body></html>"""
-    return HTMLResponse(page)
-
-
-async def _resolve_name(product_id: str, app_state) -> str | None:
-    """Fetch product name from the Uniqlo API. Returns ``None`` if not found."""
-    products = await app_state.sale_checker.http_client.fetch_products_by_ids(
-        [product_id],
-    )
+async def _resolve_name(product_id: str, runtime: Runtime) -> str | None:
+    """Look up a product's name in the Uniqlo catalogue (``None`` when unknown)."""
+    client = runtime.state.sale_checker.http_client
+    products = await client.fetch_products_by_ids([product_id])
     return products[0].name if products else None
 
 
 @router.get("/products/{product_id}/verify")
 async def verify_product(
-    product_id: str, app_state=Depends(_get_app_state),
-) -> dict[str, Any]:
-    """Check if a product exists in the Uniqlo API and return its name."""
-    name = await _resolve_name(product_id, app_state)
+    product_id: str, runtime: Runtime = Depends(get_runtime),
+) -> dict[str, str]:
+    """Check that a product exists in the Uniqlo catalogue and return its name."""
+    name = await _resolve_name(product_id, runtime)
     if name is None:
         raise HTTPException(
             status_code=404,
@@ -213,153 +150,210 @@ async def verify_product(
     return {"product_id": product_id, "name": name}
 
 
-async def _save_and_reload(data: dict, app) -> None:
-    """Validate, persist, and reload from a raw config dict."""
-    from uniqlo_sales_alerter.config import AppConfig, save_config
-    from uniqlo_sales_alerter.main import reload_config
+@router.get("/config")
+async def get_config(runtime: Runtime = Depends(get_runtime)) -> dict[str, Any]:
+    """Return the active configuration (secrets are redacted)."""
+    return redact_secrets(runtime.config.model_dump())
 
-    config = AppConfig.model_validate(data)
-    save_config(config)
-    await reload_config(app)
+
+@router.put("/config")
+async def update_config(
+    runtime: Runtime = Depends(get_runtime),
+    body: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    """Validate, persist, and activate a complete configuration.
+
+    Redacted secrets (``"***"``) in *body* keep their current values.
+    Errors are returned as JSON because the settings page displays them.
+    """
+
+    def replace(current: AppConfig) -> AppConfig:
+        _restore_secrets(body, current)
+        return AppConfig.model_validate(body)
+
+    try:
+        await runtime.update_config(replace)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save the configuration: {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Config saved but reload failed")
+        raise HTTPException(
+            status_code=500, detail=f"Config saved but reload failed: {exc}",
+        ) from exc
+
+    return {
+        "status": "ok",
+        "message": "Configuration saved and reloaded",
+        "config": redact_secrets(runtime.config.model_dump()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Browser action endpoints (GET so they work as plain links in notifications)
+# ---------------------------------------------------------------------------
+
+_ACTION_PAGE = Template("""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>$title</title>
+<style>
+body{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;
+background:#f2f2f2;display:flex;align-items:center;justify-content:center;
+min-height:100vh;margin:0;color:#333}
+.card{background:#fff;border-radius:6px;padding:40px 48px;text-align:center;
+box-shadow:0 2px 12px rgba(0,0,0,.08);max-width:460px}
+h1{color:#ED1D24;font-size:1.3rem;margin-bottom:12px}
+p{color:#555;font-size:.95rem;line-height:1.5}
+</style></head><body><div class="card">
+<h1>$title</h1><p>$body</p>
+<p style="margin-top:18px;font-size:.8rem;color:#999">
+You can close this tab.</p>
+</div></body></html>""")
+
+
+def _action_page(title: str, body: str) -> HTMLResponse:
+    """Render the confirmation page for an action link (*body* is pre-escaped HTML)."""
+    return HTMLResponse(_ACTION_PAGE.substitute(title=html.escape(title), body=body))
+
+
+def _bold(text: str) -> str:
+    return f"<b>{html.escape(text)}</b>"
+
+
+def _not_found_page(product_id: str) -> HTMLResponse:
+    return _action_page(
+        "Product not found",
+        f"Could not find {_bold(product_id)} in the Uniqlo catalogue. "
+        "Check the product ID or URL and try again.",
+    )
+
+
+async def _save_action(runtime: Runtime, mutate: ConfigMutation) -> HTMLResponse | None:
+    """Apply an action's config change; return an error page when it can't be saved."""
+    try:
+        await runtime.update_config(mutate)
+    except OSError as exc:
+        logger.error("Could not save the configuration: %s", exc)
+        return _action_page(
+            "Could not save",
+            f"The configuration file could not be written: {html.escape(str(exc))}",
+        )
+    return None
 
 
 @actions_router.get("/ignore/{product_id}")
 async def action_ignore(
-    request: Request,
     product_id: str,
-    app_state=Depends(_get_app_state),
+    runtime: Runtime = Depends(get_runtime),
     name: str = Query(""),
 ) -> HTMLResponse:
-    """Add a product to the ignore list (browser-friendly)."""
-    current = app_state.config
+    """Add a product to the ignore list."""
     pid_upper = product_id.upper()
-    if any(p.id.upper() == pid_upper for p in current.filters.ignored_products):
+
+    def is_ignored(config: AppConfig) -> bool:
+        return any(entry.id.upper() == pid_upper for entry in config.filters.ignored_products)
+
+    if is_ignored(runtime.config):
         return _action_page(
-            "Already ignored",
-            f"<b>{html.escape(name or product_id)}</b> is already on your "
-            "ignore list.",
+            "Already ignored", f"{_bold(name or product_id)} is already on your ignore list.",
         )
-
+    name = name or await _resolve_name(product_id, runtime) or ""
     if not name:
-        name = await _resolve_name(product_id, app_state) or ""
-    if not name:
-        return _action_page(
-            "Product not found",
-            f"Could not find <b>{html.escape(product_id)}</b> in the Uniqlo "
-            "catalogue. Check the product ID or URL and try again.",
-        )
+        return _not_found_page(product_id)
 
-    data = current.model_dump()
-    data["filters"]["ignored_products"].append(
-        {"id": product_id, "name": name},
-    )
-    await _save_and_reload(data, request.app)
+    def add(current: AppConfig) -> AppConfig | None:
+        if is_ignored(current):
+            return None
+        updated = current.model_copy(deep=True)
+        updated.filters.ignored_products.append(IgnoredProduct(id=product_id, name=name))
+        return updated
 
-    return _action_page(
-        "Product ignored",
-        f"<b>{html.escape(name)}</b> has been added to your ignore list.",
-    )
+    if error_page := await _save_action(runtime, add):
+        return error_page
+    return _action_page("Product ignored", f"{_bold(name)} has been added to your ignore list.")
 
 
 @actions_router.get("/unwatch/{product_id}")
 async def action_unwatch(
-    request: Request,
     product_id: str,
-    app_state=Depends(_get_app_state),
+    runtime: Runtime = Depends(get_runtime),
     name: str = Query(""),
     color: str = Query(""),
     size: str = Query(""),
 ) -> HTMLResponse:
-    """Remove a variant from the watch list (browser-friendly).
+    """Remove a watched variant.
 
-    When *color* and *size* are provided, only the matching variant is
-    removed.  Without them, all watched variants for the product are
-    removed (backward-compatible fallback).
+    With *color* and *size* only that variant is removed; without them every
+    watched variant of the product is (the link format used before 1.6).
     """
-    current = app_state.config
     pid_upper = product_id.upper()
-    before = len(current.filters.watched_variants)
 
-    if color or size:
-        kept = [
-            wv for wv in current.filters.watched_variants
-            if not (
-                wv.id.upper() == pid_upper
-                and wv.color == color
-                and wv.size == size
-            )
-        ]
-    else:
-        kept = [
-            wv for wv in current.filters.watched_variants
-            if wv.id.upper() != pid_upper
-        ]
+    def matches(wv: WatchedVariant) -> bool:
+        if wv.id.upper() != pid_upper:
+            return False
+        return not (color or size) or (wv.color == color and wv.size == size)
 
-    if len(kept) == before:
+    if not any(matches(wv) for wv in runtime.config.filters.watched_variants):
         return _action_page(
-            "Not watched",
-            f"<b>{html.escape(name or product_id)}</b> is not on your "
-            "watch list.",
+            "Not watched", f"{_bold(name or product_id)} is not on your watch list.",
         )
 
-    data = current.model_dump()
-    data["filters"]["watched_variants"] = [
-        wv.model_dump() for wv in kept
-    ]
-    await _save_and_reload(data, request.app)
+    def remove(current: AppConfig) -> AppConfig | None:
+        updated = current.model_copy(deep=True)
+        variants = updated.filters.watched_variants
+        kept = [wv for wv in variants if not matches(wv)]
+        if len(kept) == len(variants):
+            return None
+        updated.filters.watched_variants = kept
+        return updated
 
-    display = html.escape(name or product_id)
+    if error_page := await _save_action(runtime, remove):
+        return error_page
     return _action_page(
-        "Variant unwatched",
-        f"<b>{display}</b> has been removed from your watch list.",
+        "Variant unwatched", f"{_bold(name or product_id)} has been removed from your watch list.",
     )
 
 
 @actions_router.get("/watch/{product_id}")
 async def action_watch(
-    request: Request,
     product_id: str,
-    app_state=Depends(_get_app_state),
+    runtime: Runtime = Depends(get_runtime),
     name: str = Query(""),
     url: str = Query(""),
 ) -> HTMLResponse:
-    """Add a variant to the watch list (browser-friendly)."""
-    from uniqlo_sales_alerter.config import parse_uniqlo_url
-
-    fields = parse_uniqlo_url(url) if url else {}
-    color = fields.get("color", "")
-    size = fields.get("size", "")
+    """Add a variant — the colour and size encoded in *url* — to the watch list."""
+    fields = parse_uniqlo_url(url)
+    color, size = fields["color"], fields["size"]
     pid_upper = product_id.upper()
 
-    current = app_state.config
-    if any(
-        wv.id.upper() == pid_upper
-        and wv.color == color and wv.size == size
-        for wv in current.filters.watched_variants
-    ):
-        return _action_page(
-            "Already watched",
-            f"<b>{html.escape(name or product_id)}</b> is already on your "
-            "watch list.",
+    def is_watched(config: AppConfig) -> bool:
+        return any(
+            wv.id.upper() == pid_upper and wv.color == color and wv.size == size
+            for wv in config.filters.watched_variants
         )
 
-    if not name:
-        name = await _resolve_name(product_id, app_state) or ""
-    if not name:
+    if is_watched(runtime.config):
         return _action_page(
-            "Product not found",
-            f"Could not find <b>{html.escape(product_id)}</b> in the Uniqlo "
-            "catalogue. Check the product URL and try again.",
+            "Already watched", f"{_bold(name or product_id)} is already on your watch list.",
         )
+    name = name or await _resolve_name(product_id, runtime) or ""
+    if not name:
+        return _not_found_page(product_id)
 
-    entry: dict = {"url": url, "name": name} if url else {
-        "id": product_id, "name": name,
-    }
-    data = current.model_dump()
-    data["filters"]["watched_variants"].append(entry)
-    await _save_and_reload(data, request.app)
+    def add(current: AppConfig) -> AppConfig | None:
+        if is_watched(current):
+            return None
+        updated = current.model_copy(deep=True)
+        updated.filters.watched_variants.append(WatchedVariant(
+            url=url, id=product_id, price_group=fields["price_group"],
+            name=name, color=color, size=size,
+        ))
+        return updated
 
-    return _action_page(
-        "Variant watched",
-        f"<b>{html.escape(name)}</b> has been added to your watch list.",
-    )
+    if error_page := await _save_action(runtime, add):
+        return error_page
+    return _action_page("Variant watched", f"{_bold(name)} has been added to your watch list.")

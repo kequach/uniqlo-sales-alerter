@@ -8,11 +8,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from uniqlo_sales_alerter import config as config_module
-from uniqlo_sales_alerter.config import AppConfig
+from uniqlo_sales_alerter.config import CONFIG_FILE_ENV, AppConfig
 from uniqlo_sales_alerter.models.products import SaleItem
-from uniqlo_sales_alerter.services import sale_checker as sale_checker_module
-from uniqlo_sales_alerter.services.sale_checker import SaleChecker
+from uniqlo_sales_alerter.services.sale_checker import STATE_FILE_ENV, SaleChecker
 
 _SAMPLE_BASE_URL = "https://www.uniqlo.com/de/de/products/E123456-000/00?colorDisplayCode=00"
 
@@ -27,7 +25,7 @@ class IsolatedPaths:
 
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedPaths:
-    """Point the default config and state files at a per-test temp dir.
+    """Point ``$CONFIG_FILE`` and ``$STATE_FILE`` at a per-test temp dir.
 
     Keeps tests from reading or overwriting the developer's real
     ``config.yaml`` / ``.seen_variants.json`` in the working directory.
@@ -36,8 +34,8 @@ def isolated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedP
         config_file=tmp_path / "config.yaml",
         state_file=tmp_path / ".seen_variants.json",
     )
-    monkeypatch.setattr(config_module, "_DEFAULT_CONFIG_PATH", paths.config_file)
-    monkeypatch.setattr(sale_checker_module, "_DEFAULT_STATE_PATH", paths.state_file)
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(paths.config_file))
+    monkeypatch.setenv(STATE_FILE_ENV, str(paths.state_file))
     return paths
 
 

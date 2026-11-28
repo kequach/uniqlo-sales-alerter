@@ -1,70 +1,70 @@
-"""CLI entry-point: ``python -m uniqlo_sales_alerter [--preview-cli|--preview-html]``."""
+"""CLI entry point.
+
+``python -m uniqlo_sales_alerter [--preview-cli | --preview-html] [--config PATH]``
+"""
 
 from __future__ import annotations
 
 import argparse
-import logging
 import os
-import sys
+from pathlib import Path
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+from uniqlo_sales_alerter.config import CONFIG_FILE_ENV, load_config
+from uniqlo_sales_alerter.logging_setup import configure_logging
+
+_HOST = "0.0.0.0"
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Uniqlo Sales Alerter",
+        prog="python -m uniqlo_sales_alerter",
+        description="Uniqlo Sales Alerter — monitors Uniqlo sales and sends notifications.",
     )
-    preview_group = parser.add_mutually_exclusive_group()
-    preview_group.add_argument(
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument(
         "--preview-cli",
         action="store_true",
-        help="Enable CLI preview and start the server.",
+        help="Also print matching deals to the terminal (same as PREVIEW_CLI=true).",
     )
-    preview_group.add_argument(
+    preview.add_argument(
         "--preview-html",
         action="store_true",
-        help="Enable HTML preview and start the server.",
+        help="Also write an HTML report and open it in the browser (same as PREVIEW_HTML=true).",
     )
-    preview_group.add_argument(
+    preview.add_argument(
         "--preview",
         action="store_true",
-        help=argparse.SUPPRESS,  # backward compat alias for --preview-cli
+        help=argparse.SUPPRESS,  # pre-1.4 alias of --preview-cli
     )
     parser.add_argument(
         "--config",
+        metavar="PATH",
         default=None,
-        help="Path to config.yaml (default: config.yaml in project root).",
+        help=f"Path to config.yaml (default: ${CONFIG_FILE_ENV} or ./config.yaml).",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main(argv: list[str] | None = None) -> None:
+    """Parse the command line and run the server."""
+    args = _parse_args(argv)
+    configure_logging()
+    if args.config:
+        os.environ[CONFIG_FILE_ENV] = str(Path(args.config).resolve())
     if args.preview or args.preview_cli:
         os.environ.setdefault("PREVIEW_CLI", "true")
     elif args.preview_html:
         os.environ.setdefault("PREVIEW_HTML", "true")
-
     _run_server()
 
 
 def _run_server() -> None:
-    try:
-        import uvicorn
-    except ImportError:
-        print("uvicorn is required to run the server. Install it with:")
-        print("  pip install uvicorn[standard]")
-        sys.exit(1)
-
-    from uniqlo_sales_alerter.config import load_config
-
-    config = load_config()
-    port = config.port
+    import uvicorn  # deferred so that ``--help`` stays fast
 
     uvicorn.run(
         "uniqlo_sales_alerter.main:app",
-        host="0.0.0.0",
-        port=port,
+        host=_HOST,
+        port=load_config().port,
         log_level="info",
     )
 

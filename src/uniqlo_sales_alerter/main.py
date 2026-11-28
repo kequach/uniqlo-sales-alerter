@@ -1,201 +1,63 @@
-"""Application entry-point — FastAPI app, lifespan, and scheduler wiring."""
+"""ASGI application: FastAPI app, lifespan wiring, and the web pages."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
-from typing import AsyncIterator
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI
 from fastapi.responses import HTMLResponse
 
-from uniqlo_sales_alerter.api.routes import _redact_secrets, actions_router, router
-from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
-from uniqlo_sales_alerter.config import AppConfig, load_config, save_config
-from uniqlo_sales_alerter.models.products import SaleCheckResult
-from uniqlo_sales_alerter.notifications.dispatcher import NotificationDispatcher
-from uniqlo_sales_alerter.services.enrichment import enrich_config
-from uniqlo_sales_alerter.services.sale_checker import SaleChecker
+from uniqlo_sales_alerter import __version__
+from uniqlo_sales_alerter.api.routes import actions_router, get_runtime, redact_secrets, router
+from uniqlo_sales_alerter.config import AppConfig, config_path, load_config, save_config
+from uniqlo_sales_alerter.logging_setup import configure_logging
+from uniqlo_sales_alerter.runtime import Runtime
 from uniqlo_sales_alerter.settings_ui import build_settings_page
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logging.getLogger("curl_cffi").setLevel(logging.WARNING)
-logging.getLogger("apscheduler").setLevel(logging.WARNING)
+configure_logging()
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class AppState:
-    config: AppConfig
-    sale_checker: SaleChecker
-    dispatcher: NotificationDispatcher
-    scheduler: AsyncIOScheduler = field(default_factory=AsyncIOScheduler)
-    last_check_at: datetime | None = None
+def _persist_startup_config(config: AppConfig) -> None:
+    """Write the env-merged config back to disk, tolerating read-only files.
 
-
-def _in_quiet_hours(config: AppConfig) -> bool:
-    """Return ``True`` if the current local time falls within the configured quiet window."""
-    quiet = config.quiet_hours
-    if not quiet.enabled:
-        return False
-    start_h, start_m = map(int, quiet.start.split(":"))
-    end_h, end_m = map(int, quiet.end.split(":"))
-    start = time(start_h, start_m)
-    end = time(end_h, end_m)
-    now = datetime.now().time()
-    if start <= end:
-        return start <= now < end
-    # Wraps midnight (e.g. 23:00 → 06:00)
-    return now >= start or now < end
-
-
-async def run_sale_check(app_state: AppState) -> SaleCheckResult:
-    """Execute a sale check and dispatch notifications."""
+    A read-only ``config.yaml`` (e.g. a ``:ro`` Docker mount) is a valid
+    setup: the alerter runs with the loaded settings, but changes made in
+    the web UI cannot be saved.
+    """
     try:
-        result = await app_state.sale_checker.check()
-        app_state.last_check_at = datetime.now()
-        logger.info(
-            "Sale check complete — %d matching deals (%d new)",
-            len(result.matching_deals),
-            len(result.new_deals),
+        save_config(config)
+    except OSError as exc:
+        logger.warning(
+            "Could not write %s (%s) — continuing with the loaded settings; "
+            "changes made in the web UI cannot be saved",
+            config_path(), exc,
         )
-
-        notify_on = app_state.config.notifications.notify_on
-        deals_to_notify = (
-            result.matching_deals if notify_on == "every_check" else result.new_deals
-        )
-        if deals_to_notify:
-            await app_state.dispatcher.dispatch(deals_to_notify)
-
-        return result
-
-    except Exception:
-        logger.exception("Sale check failed")
-        raise
-
-
-def _add_check_job(app_state: AppState) -> None:
-    """Register periodic and/or fixed-time sale checks with the scheduler."""
-
-    async def _interval_job() -> None:
-        if _in_quiet_hours(app_state.config):
-            logger.debug("Quiet hours active (%s – %s) — skipping periodic check",
-                         app_state.config.quiet_hours.start,
-                         app_state.config.quiet_hours.end)
-            return
-        interval = app_state.config.uniqlo.check_interval_minutes
-        if (
-            app_state.last_check_at
-            and datetime.now() - app_state.last_check_at
-            < timedelta(minutes=interval * 0.8)
-        ):
-            logger.debug(
-                "Skipping periodic check — a scheduled check ran recently",
-            )
-            return
-        await run_sale_check(app_state)
-
-    async def _scheduled_job() -> None:
-        await run_sale_check(app_state)
-
-    interval = app_state.config.uniqlo.check_interval_minutes
-    if interval > 0:
-        app_state.scheduler.add_job(
-            _interval_job, "interval", minutes=interval,
-            id="sale_check_interval",
-        )
-        logger.info("Scheduled periodic checks every %d minute(s)", interval)
-    else:
-        logger.info("Periodic checks disabled (check_interval_minutes=0)")
-
-    for check_time in app_state.config.uniqlo.scheduled_checks:
-        hour, minute = check_time.split(":")
-        app_state.scheduler.add_job(
-            _scheduled_job, "cron",
-            hour=int(hour), minute=int(minute),
-            id=f"sale_check_{check_time}",
-        )
-        logger.info("Scheduled fixed check at %s", check_time)
-
-
-
-async def _try_enrich(config: AppConfig, client: UniqloClient) -> None:
-    """Enrich watched/ignored metadata; save config if anything changed."""
-    try:
-        if await enrich_config(config, client):
-            save_config(config)
-    except Exception:
-        logger.warning("Watched-variant enrichment failed — will retry later")
-
-
-async def reload_config(app: FastAPI) -> AppConfig:
-    """Reload configuration from YAML (without re-applying env overrides)."""
-    current: AppState = app.state.app_state
-    current.scheduler.remove_all_jobs()
-    await current.sale_checker.close()
-
-    config = load_config(apply_env_overrides=False)
-    checker = SaleChecker(config)
-    await _try_enrich(config, checker.http_client)
-
-    dispatcher = NotificationDispatcher(config)
-    app.state.app_state = AppState(
-        config=config,
-        sale_checker=checker,
-        dispatcher=dispatcher,
-        scheduler=current.scheduler,
-    )
-
-    _add_check_job(app.state.app_state)
-    logger.info("Config reloaded")
-    return config
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Load the config, start the runtime (scheduler + startup check), clean up on exit."""
     config = load_config()
-    save_config(config)
+    _persist_startup_config(config)
 
-    checker = SaleChecker(config)
-    dispatcher = NotificationDispatcher(config)
-    app.state.app_state = AppState(
-        config=config, sale_checker=checker, dispatcher=dispatcher,
-    )
-
-    await _try_enrich(config, checker.http_client)
-
-    app_state: AppState = app.state.app_state
-    _add_check_job(app_state)
-    app_state.scheduler.start()
-
-    if config.notifications.check_on_startup:
-        try:
-            await run_sale_check(app_state)
-        except Exception:
-            logger.exception("Initial sale check failed — will retry on schedule")
-    else:
-        logger.info("Startup check disabled (check_on_startup=false)")
-
+    runtime = await Runtime.create(config)
+    app.state.runtime = runtime
+    runtime.start()
     logger.info("Settings UI: http://localhost:%d/settings", config.port)
-
-    yield
-
-    app_state = app.state.app_state
-    app_state.scheduler.shutdown(wait=False)
-    await app_state.sale_checker.close()
-    logger.info("Scheduler stopped")
+    try:
+        yield
+    finally:
+        await runtime.shutdown()
+        logger.info("Scheduler stopped")
 
 
 app = FastAPI(
     title="Uniqlo Sales Alerter",
     description="Monitors Uniqlo sales and surfaces deals matching your criteria.",
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
 )
 
@@ -205,12 +67,11 @@ app.include_router(actions_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    """Liveness probe (used by the Docker healthcheck)."""
     return {"status": "ok"}
 
 
 @app.get("/settings", response_class=HTMLResponse)
-async def settings_page(request: Request) -> HTMLResponse:
+async def settings_page(runtime: Runtime = Depends(get_runtime)) -> HTMLResponse:
     """Serve the configuration web UI."""
-    app_state: AppState = request.app.state.app_state
-    config_data = _redact_secrets(app_state.config.model_dump())
-    return HTMLResponse(build_settings_page(config_data))
+    return HTMLResponse(build_settings_page(redact_secrets(runtime.config.model_dump())))

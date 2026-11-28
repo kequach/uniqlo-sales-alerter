@@ -15,6 +15,7 @@ from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
 from uniqlo_sales_alerter.config import AppConfig, load_config, save_config
 from uniqlo_sales_alerter.models.products import SaleCheckResult, SaleItem, UniqloProduct
 from uniqlo_sales_alerter.notifications.dispatcher import NotificationDispatcher
+from uniqlo_sales_alerter.runtime import AppState, Runtime
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
 
 from .conftest import IsolatedPaths, make_raw_product
@@ -49,7 +50,7 @@ def make_client(
     lookups used for name resolution and reload enrichment are stubbed, so
     tests exercise the real save → reload → serve path without the network.
     """
-    from uniqlo_sales_alerter.main import AppState, app
+    from uniqlo_sales_alerter.main import app
 
     monkeypatch.setattr(UniqloClient, "fetch_products_by_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(UniqloClient, "fetch_product_l2s", AsyncMock(return_value=[]))
@@ -63,11 +64,11 @@ def make_client(
         save_config(config, isolated_paths.config_file)
         checker = SaleChecker(config, state_file=isolated_paths.state_file)
         checker.last_result = last_result
-        app.state.app_state = AppState(
+        app.state.runtime = Runtime(AppState(
             config=config,
             sale_checker=checker,
             dispatcher=NotificationDispatcher(config),
-        )
+        ))
         app.router.lifespan_context = None  # type: ignore[assignment]
         return TestClient(app)
 
@@ -87,7 +88,7 @@ def _saved_config(paths: IsolatedPaths) -> AppConfig:
 def _set_last_result(deals: list[SaleItem]) -> None:
     from uniqlo_sales_alerter.main import app
 
-    app.state.app_state.sale_checker.last_result = _make_result(deals)
+    app.state.runtime.state.sale_checker.last_result = _make_result(deals)
 
 
 class TestHealthEndpoint:
@@ -164,7 +165,7 @@ class TestTriggerCheck:
 
         result = _make_result()
         with patch.object(
-            app.state.app_state.sale_checker,
+            app.state.runtime.state.sale_checker,
             "check", new_callable=AsyncMock, return_value=result,
         ):
             resp = client.post("/api/v1/sales/check")
@@ -230,6 +231,21 @@ class TestConfigEndpoint:
         assert resp.status_code == 400
         assert isolated_paths.config_file.read_text(encoding="utf-8") == before
 
+    def test_put_reports_unwritable_config_as_json_error(
+        self, make_client: ClientFactory, isolated_paths: IsolatedPaths,
+    ):
+        client = make_client()
+        isolated_paths.config_file.unlink()
+        isolated_paths.config_file.mkdir()  # writing to a directory raises OSError
+        body = client.get("/api/v1/config").json()
+        body["filters"]["min_sale_percentage"] = 10
+
+        resp = client.put("/api/v1/config", json=body)
+
+        assert resp.status_code == 500
+        assert "Could not save the configuration" in resp.json()["detail"]
+        assert client.get("/api/v1/config").json()["filters"]["min_sale_percentage"] == 50
+
 
 class TestIgnoreAction:
     def test_adds_product_and_persists(
@@ -275,6 +291,17 @@ class TestWatchAction:
         assert [(v.id, v.color, v.size, v.name) for v in variants] == [
             ("E483045-000", "70", "003", "Satin Rock"),
         ]
+
+    def test_uses_path_product_id_when_url_is_not_a_product_page(
+        self, make_client: ClientFactory, isolated_paths: IsolatedPaths,
+    ):
+        """An ID-less entry would match every product, so the path ID is always used."""
+        make_client().get(
+            "/actions/watch/E483045-000",
+            params={"name": "Satin Rock", "url": "https://www.uniqlo.com/de/de/feature/sale"},
+        )
+        variants = _saved_config(isolated_paths).filters.watched_variants
+        assert [variant.id for variant in variants] == ["E483045-000"]
 
     def test_already_watched_variant(self, make_client: ClientFactory):
         client = make_client(
@@ -337,3 +364,10 @@ class TestSettingsPage:
         payload = "</script><img src=x onerror=alert(1)>"
         client = make_client({"filters": {"ignored_keywords": [payload]}})
         assert payload not in client.get("/settings").text
+
+    def test_lists_storefronts_grouped_by_support_level(self, make_client: ClientFactory):
+        page = make_client({"uniqlo": {"country": "th/en"}}).get("/settings").text
+        assert '<option value="th/en">Thailand (th/en)</option>' in page
+        full = page.index('<optgroup label="Full Support">')
+        limited = page.index('<optgroup label="Limited Support (no discount %)">')
+        assert full < page.index('value="ph/en"') < limited < page.index('value="sg/en"')

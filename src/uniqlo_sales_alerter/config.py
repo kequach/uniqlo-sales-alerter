@@ -1,44 +1,70 @@
-"""Configuration loading and validation.
+"""Configuration loading, validation, and persistence.
 
-Reads ``config.yaml``, resolves ``${ENV_VAR}`` placeholders from environment
-variables, and exposes the result as typed Pydantic models.
+Reads ``config.yaml`` (or the file named by ``$CONFIG_FILE``), resolves
+``${ENV_VAR}`` placeholders from the environment, and exposes the result as
+typed Pydantic models.
 
 When no YAML file is present the entire configuration can be supplied via
-environment variables (see :func:`_config_from_env`).  Env vars are also
-applied as overrides on top of a YAML file when both are present.
+environment variables (see :data:`_ENV_MAP`).  Env vars are also applied as
+overrides on top of a YAML file when both are present.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
+from uniqlo_sales_alerter.models.products import parse_variant_codes
+
 logger = logging.getLogger(__name__)
 
+CONFIG_FILE_ENV = "CONFIG_FILE"
+_DEFAULT_CONFIG_NAME = "config.yaml"
+_DEFAULT_PRICE_GROUP = "00"
+_TIME_FORMAT = "%H:%M"
 _ENV_VAR_RE = re.compile(r"\$\{([^}]+)\}")
-_DEFAULT_CONFIG_PATH = Path.cwd() / "config.yaml"
+_TRUTHY = frozenset({"1", "true", "yes"})
+
+
+def config_path() -> Path:
+    """Location of the config file: ``$CONFIG_FILE`` or ``./config.yaml``."""
+    return Path(os.environ.get(CONFIG_FILE_ENV) or Path.cwd() / _DEFAULT_CONFIG_NAME)
+
+
+# ---------------------------------------------------------------------------
+# ${VAR} placeholders
+# ---------------------------------------------------------------------------
+
+
+def _substitute_env_vars(text: str, *, warn: bool = True) -> str:
+    """Replace every ``${VAR}`` in *text* with ``os.environ[VAR]`` (empty when unset)."""
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        value = os.environ.get(name, "")
+        if not value and warn:
+            logger.warning("Environment variable %s is not set", name)
+        return value
+
+    return _ENV_VAR_RE.sub(_replace, text)
 
 
 def _resolve_env_vars(value: object) -> object:
-    """Recursively walk a data structure and replace ``${VAR}`` with ``os.environ[VAR]``."""
+    """Recursively resolve ``${VAR}`` placeholders in a loaded YAML structure."""
     if isinstance(value, str):
-        def _replacer(match: re.Match[str]) -> str:
-            var = match.group(1)
-            resolved = os.environ.get(var, "")
-            if not resolved:
-                logger.warning("Environment variable %s is not set", var)
-            return resolved
-
-        return _ENV_VAR_RE.sub(_replacer, value)
+        return _substitute_env_vars(value)
     if isinstance(value, dict):
         return {key: _resolve_env_vars(val) for key, val in value.items()}
     if isinstance(value, list):
@@ -50,99 +76,150 @@ def _resolve_env_vars(value: object) -> object:
 # Environment variable → config mapping
 # ---------------------------------------------------------------------------
 
-_ENV_MAP: list[tuple[str, list[str], str]] = [
-    # (ENV_VAR_NAME, config_path_segments, type)
+_EnvKind = Literal["str", "int", "float", "bool", "list"]
+
+_ENV_MAP: tuple[tuple[str, tuple[str, ...], _EnvKind], ...] = (
+    # (ENV_VAR_NAME, config path, value kind)
     # -- uniqlo --
-    ("UNIQLO_COUNTRY",              ["uniqlo", "country"],                       "str"),
-    ("UNIQLO_CHECK_INTERVAL",       ["uniqlo", "check_interval_minutes"],        "int"),
-    ("SCHEDULED_CHECKS",            ["uniqlo", "scheduled_checks"],              "list"),
-    ("UNIQLO_SALE_PATHS",           ["uniqlo", "sale_paths"],                    "list"),
+    ("UNIQLO_COUNTRY",                   ("uniqlo", "country"),                        "str"),
+    ("UNIQLO_CHECK_INTERVAL",            ("uniqlo", "check_interval_minutes"),         "int"),
+    ("SCHEDULED_CHECKS",                 ("uniqlo", "scheduled_checks"),               "list"),
+    ("UNIQLO_SALE_PATHS",                ("uniqlo", "sale_paths"),                     "list"),
     # -- filters --
-    ("FILTER_GENDER",               ["filters", "gender"],                       "list"),
-    ("FILTER_MIN_SALE_PERCENTAGE",  ["filters", "min_sale_percentage"],          "float"),
-    ("FILTER_SIZES_CLOTHING",       ["filters", "sizes", "clothing"],            "list"),
-    ("FILTER_SIZES_PANTS",          ["filters", "sizes", "pants"],               "list"),
-    ("FILTER_SIZES_SHOES",          ["filters", "sizes", "shoes"],               "list"),
-    ("FILTER_SIZES_ONE_SIZE",       ["filters", "sizes", "one_size"],            "bool"),
-    ("FILTER_WATCHED_URLS",         ["filters", "watched_urls"],                 "list"),
-    ("FILTER_IGNORED_IDS",          ["filters", "ignored_products"],             "list"),
-    ("FILTER_IGNORED_KEYWORDS",     ["filters", "ignored_keywords"],             "list"),
+    ("FILTER_GENDER",                    ("filters", "gender"),                        "list"),
+    ("FILTER_MIN_SALE_PERCENTAGE",       ("filters", "min_sale_percentage"),           "float"),
+    ("FILTER_SIZES_CLOTHING",            ("filters", "sizes", "clothing"),             "list"),
+    ("FILTER_SIZES_PANTS",               ("filters", "sizes", "pants"),                "list"),
+    ("FILTER_SIZES_SHOES",               ("filters", "sizes", "shoes"),                "list"),
+    ("FILTER_SIZES_ONE_SIZE",            ("filters", "sizes", "one_size"),             "bool"),
+    ("FILTER_WATCHED_URLS",              ("filters", "watched_urls"),                  "list"),
+    ("FILTER_IGNORED_IDS",               ("filters", "ignored_products"),              "list"),
+    ("FILTER_IGNORED_KEYWORDS",          ("filters", "ignored_keywords"),              "list"),
     # -- server --
-    ("SERVER_URL",                  ["server_url"],                              "str"),
-    ("PORT",                        ["port"],                                    "int"),
+    ("SERVER_URL",                       ("server_url",),                              "str"),
+    ("PORT",                             ("port",),                                    "int"),
     # -- notifications --
-    ("NOTIFY_ON",                   ["notifications", "notify_on"],              "str"),
-    ("CHECK_ON_STARTUP",            ["notifications", "check_on_startup"],       "bool"),
-    ("PREVIEW_CLI",                 ["notifications", "preview_cli"],            "bool"),
-    ("PREVIEW_HTML",                ["notifications", "preview_html"],           "bool"),
-    ("NOTIFY_LOW_STOCK_THRESHOLD",       ["notifications", "low_stock_threshold"],       "int"),
-    ("NOTIFY_SUPPRESS_LOW_STOCK_ALERTS", ["notifications", "suppress_low_stock_alerts"], "bool"),
-    ("NOTIFY_STATE_RETENTION_DAYS",      ["notifications", "state_retention_days"],      "int"),
-    ("NOTIFY_ALERT_REASONS",             ["notifications", "alert_reasons"],             "list"),
+    ("NOTIFY_ON",                        ("notifications", "notify_on"),               "str"),
+    ("CHECK_ON_STARTUP",                 ("notifications", "check_on_startup"),        "bool"),
+    ("PREVIEW_CLI",                      ("notifications", "preview_cli"),             "bool"),
+    ("PREVIEW_HTML",                     ("notifications", "preview_html"),            "bool"),
+    ("NOTIFY_LOW_STOCK_THRESHOLD",       ("notifications", "low_stock_threshold"),     "int"),
+    ("NOTIFY_SUPPRESS_LOW_STOCK_ALERTS", ("notifications", "suppress_low_stock_alerts"), "bool"),
+    ("NOTIFY_STATE_RETENTION_DAYS",      ("notifications", "state_retention_days"),    "int"),
+    ("NOTIFY_ALERT_REASONS",             ("notifications", "alert_reasons"),           "list"),
     # -- telegram --
-    ("TELEGRAM_ENABLED",            ["notifications", "channels", "telegram", "enabled"],   "bool"),
-    ("TELEGRAM_BOT_TOKEN",          ["notifications", "channels", "telegram", "bot_token"], "str"),
-    ("TELEGRAM_CHAT_ID",            ["notifications", "channels", "telegram", "chat_id"],   "str"),
+    ("TELEGRAM_ENABLED",    ("notifications", "channels", "telegram", "enabled"),      "bool"),
+    ("TELEGRAM_BOT_TOKEN",  ("notifications", "channels", "telegram", "bot_token"),    "str"),
+    ("TELEGRAM_CHAT_ID",    ("notifications", "channels", "telegram", "chat_id"),      "str"),
     # -- quiet hours --
-    ("QUIET_HOURS_ENABLED",         ["quiet_hours", "enabled"],                             "bool"),
-    ("QUIET_HOURS_START",           ["quiet_hours", "start"],                               "str"),
-    ("QUIET_HOURS_END",             ["quiet_hours", "end"],                                 "str"),
+    ("QUIET_HOURS_ENABLED",              ("quiet_hours", "enabled"),                   "bool"),
+    ("QUIET_HOURS_START",                ("quiet_hours", "start"),                     "str"),
+    ("QUIET_HOURS_END",                  ("quiet_hours", "end"),                       "str"),
     # -- email / SMTP --
-    ("EMAIL_ENABLED",               ["notifications", "channels", "email", "enabled"],      "bool"),
-    ("SMTP_HOST",                   ["notifications", "channels", "email", "smtp_host"],    "str"),
-    ("SMTP_PORT",                   ["notifications", "channels", "email", "smtp_port"],    "int"),
-    ("SMTP_USE_TLS",                ["notifications", "channels", "email", "use_tls"],      "bool"),
-    ("SMTP_USER",                   ["notifications", "channels", "email", "smtp_user"],    "str"),
-    ("SMTP_PASSWORD",               ["notifications", "channels", "email", "smtp_password"],"str"),
-    ("SMTP_FROM",                   ["notifications", "channels", "email", "from_address"], "str"),
-    ("SMTP_TO",                     ["notifications", "channels", "email", "to_addresses"], "list"),
-]
+    ("EMAIL_ENABLED",       ("notifications", "channels", "email", "enabled"),         "bool"),
+    ("SMTP_HOST",           ("notifications", "channels", "email", "smtp_host"),       "str"),
+    ("SMTP_PORT",           ("notifications", "channels", "email", "smtp_port"),       "int"),
+    ("SMTP_USE_TLS",        ("notifications", "channels", "email", "use_tls"),         "bool"),
+    ("SMTP_USER",           ("notifications", "channels", "email", "smtp_user"),       "str"),
+    ("SMTP_PASSWORD",       ("notifications", "channels", "email", "smtp_password"),   "str"),
+    ("SMTP_FROM",           ("notifications", "channels", "email", "from_address"),    "str"),
+    ("SMTP_TO",             ("notifications", "channels", "email", "to_addresses"),    "list"),
+)
 
 
-def _coerce(value: str, type_hint: str) -> Any:
-    """Convert a raw env var string to the appropriate Python type."""
-    if type_hint == "int":
+def _coerce(value: str, kind: _EnvKind) -> Any:
+    """Convert a raw env var string to the Python type named by *kind*."""
+    if kind == "int":
         return int(value)
-    if type_hint == "float":
+    if kind == "float":
         return float(value)
-    if type_hint == "bool":
-        return value.strip().lower() in ("1", "true", "yes")
-    if type_hint == "list":
-        return [v.strip() for v in value.split(",") if v.strip()]
+    if kind == "bool":
+        return value.strip().lower() in _TRUTHY
+    if kind == "list":
+        return [item.strip() for item in value.split(",") if item.strip()]
     return value
 
 
-def _set_nested(data: dict, keys: list[str], value: Any) -> None:
+def _set_nested(data: dict[str, Any], keys: tuple[str, ...], value: Any) -> None:
     """Set a value in a nested dict, creating intermediate dicts as needed."""
     for key in keys[:-1]:
         data = data.setdefault(key, {})
     data[keys[-1]] = value
 
 
-def _config_from_env() -> dict:
+def _config_from_env() -> dict[str, Any]:
     """Build a (partial) config dict from environment variables.
 
     Only env vars that are actually set are included; missing ones are
     left to Pydantic defaults.
     """
     result: dict[str, Any] = {}
-    for env_name, path, type_hint in _ENV_MAP:
+    for env_name, path, kind in _ENV_MAP:
         raw = os.environ.get(env_name)
-        if raw is None:
-            continue
-        _set_nested(result, path, _coerce(raw, type_hint))
+        if raw is not None:
+            _set_nested(result, path, _coerce(raw, kind))
     return result
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge *override* into *base* (override wins)."""
     merged = dict(base)
     for key, value in override.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
             merged[key] = _deep_merge(merged[key], value)
         else:
             merged[key] = value
     return merged
+
+
+# ---------------------------------------------------------------------------
+# Shared value helpers
+# ---------------------------------------------------------------------------
+
+
+def _coerce_time(value: Any, what: str) -> str:
+    """Normalise *value* to zero-padded ``HH:MM`` or raise ``ValueError``.
+
+    Integers are accepted too: PyYAML (YAML 1.1) reads an unquoted ``8:00``
+    as the sexagesimal number 480.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        hours, minutes = divmod(value, 60)
+        value = f"{hours}:{minutes:02d}"
+    text = str(value).strip()
+    try:
+        return datetime.strptime(text, _TIME_FORMAT).strftime(_TIME_FORMAT)
+    except ValueError:
+        raise ValueError(
+            f"Invalid {what} {text!r} — expected 24-hour HH:MM (e.g. '12:00')",
+        ) from None
+
+
+def _parse_time(value: str) -> time:
+    return datetime.strptime(value, _TIME_FORMAT).time()
+
+
+def parse_uniqlo_url(url: str) -> dict[str, str]:
+    """Extract ``id``, ``price_group``, ``color`` and ``size`` from a product URL.
+
+    Accepts ``…/products/{id}/{priceGroup}?colorDisplayCode=…&sizeDisplayCode=…``
+    as well as the legacy ``…/products/{id}?colorCode=COL09&sizeCode=SMA003``
+    form (see :func:`parse_variant_codes`).  Missing parts come back empty,
+    except the price group, which defaults to ``"00"``.
+    """
+    segments = [segment for segment in urlparse(url).path.split("/") if segment]
+    product_id = price_group = ""
+    if "products" in segments:
+        after = segments[segments.index("products") + 1:]
+        product_id = after[0] if after else ""
+        price_group = after[1] if len(after) > 1 else ""
+    color, size = parse_variant_codes(url)
+    return {
+        "id": product_id,
+        "price_group": price_group or _DEFAULT_PRICE_GROUP,
+        "color": color,
+        "size": size,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +228,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 class UniqloConfig(BaseModel):
-    """Uniqlo API connection and scheduling settings."""
+    """Uniqlo storefront and check scheduling settings."""
 
     country: str = "de/de"
     check_interval_minutes: int = Field(default=30, ge=0)
@@ -160,94 +237,33 @@ class UniqloConfig(BaseModel):
 
     @field_validator("scheduled_checks", mode="before")
     @classmethod
-    def _validate_scheduled_checks(cls, v: Any) -> list[str]:
-        """Validate and normalise scheduled check times to HH:MM format."""
-        import time as _time
-
-        if not isinstance(v, list):
-            return v
-        cleaned: list[str] = []
-        for entry in v:
-            if isinstance(entry, int):
-                # PyYAML (YAML 1.1) parses "8:00" as sexagesimal → 480
-                hours, minutes = divmod(entry, 60)
-                if 0 <= hours <= 23 and 0 <= minutes <= 59:
-                    entry = f"{hours:02d}:{minutes:02d}"
-                else:
-                    raise ValueError(
-                        f"Invalid scheduled check time (numeric {entry}) — "
-                        f"expected 24-hour HH:MM format (e.g. '12:00')"
-                    ) from None
-            else:
-                entry = str(entry).strip()
-            if not entry:
-                continue
-            try:
-                _time.strptime(entry, "%H:%M")
-            except ValueError:
-                raise ValueError(
-                    f"Invalid scheduled check time '{entry}' — "
-                    f"expected 24-hour HH:MM format (e.g. '12:00')"
-                ) from None
-            cleaned.append(entry)
-        return cleaned
+    def _normalise_scheduled_checks(cls, value: Any) -> Any:
+        """Normalise check times to ``HH:MM``, dropping blanks and duplicates."""
+        if not isinstance(value, list):
+            return value
+        times = (
+            _coerce_time(entry, "scheduled check time")
+            for entry in value
+            if str(entry).strip()
+        )
+        return list(dict.fromkeys(times))
 
 
 class SizeFilters(BaseModel):
+    """Size names a deal must offer (empty lists disable that category's filter)."""
+
     clothing: list[str] = Field(default_factory=list)
     pants: list[str] = Field(default_factory=list)
     shoes: list[str] = Field(default_factory=list)
     one_size: bool = False
 
 
-def parse_uniqlo_url(url: str) -> dict[str, str]:
-    """Extract product fields from a Uniqlo product URL.
-
-    Handles both URL styles:
-    * ``display_code``: ``…/{id}/{priceGroup}?colorDisplayCode=XX&sizeDisplayCode=YYY``
-    * ``code``:         ``…/{id}?colorCode=COLXX&sizeCode=SMAYYY``
-
-    For the ``code`` style, the ``COL``/``SMA``/``INS``/… prefix is
-    stripped so that the returned ``color``/``size`` values are always the
-    short display-code form used internally.
-    """
-    import re
-    from urllib.parse import parse_qs, urlparse
-
-    parsed = urlparse(url)
-    parts = [segment for segment in parsed.path.split("/") if segment]
-    pid = pg = ""
-    for i, seg in enumerate(parts):
-        if seg == "products" and i + 1 < len(parts):
-            pid = parts[i + 1]
-            if i + 2 < len(parts):
-                pg = parts[i + 2]
-            break
-    params = parse_qs(parsed.query)
-
-    color = params.get("colorDisplayCode", [""])[0]
-    size = params.get("sizeDisplayCode", [""])[0]
-
-    if not color:
-        raw = params.get("colorCode", [""])[0]
-        color = re.sub(r"^[A-Z]+", "", raw)
-    if not size:
-        raw = params.get("sizeCode", [""])[0]
-        size = re.sub(r"^[A-Z]+", "", raw)
-
-    return {
-        "id": pid,
-        "price_group": pg or "00",
-        "color": color,
-        "size": size,
-    }
-
-
 class WatchedVariant(BaseModel):
     """A specific product colour+size combination to always track."""
+
     url: str = ""
     id: str = ""
-    price_group: str = "00"
+    price_group: str = _DEFAULT_PRICE_GROUP
     name: str = ""
     color: str = ""
     color_name: str = ""
@@ -255,7 +271,7 @@ class WatchedVariant(BaseModel):
     size_name: str = ""
 
     @model_validator(mode="after")
-    def _fill_from_url(self) -> "WatchedVariant":
+    def _fill_from_url(self) -> WatchedVariant:
         """Parse ``id``, ``color``, ``size``, ``price_group`` from the URL."""
         if self.url and not self.id:
             fields = parse_uniqlo_url(self.url)
@@ -268,20 +284,22 @@ class WatchedVariant(BaseModel):
 
 class IgnoredProduct(BaseModel):
     """A product to suppress from all results (any colour/size)."""
+
     id: str = ""
     url: str = ""
     name: str = ""
 
     @model_validator(mode="after")
-    def _fill_from_url(self) -> "IgnoredProduct":
-        """Extract product ID from a URL if ``id`` is blank."""
+    def _fill_from_url(self) -> IgnoredProduct:
+        """Extract the product ID from the URL when ``id`` is blank."""
         if self.url and not self.id:
-            fields = parse_uniqlo_url(self.url)
-            self.id = fields["id"]
+            self.id = parse_uniqlo_url(self.url)["id"]
         return self
 
 
 class FilterConfig(BaseModel):
+    """Which deals to surface: gender, discount, sizes, watched and ignored items."""
+
     gender: list[str] = Field(default_factory=lambda: ["men", "women"])
     min_sale_percentage: float = Field(default=50.0, ge=0, le=100)
     sizes: SizeFilters = Field(default_factory=SizeFilters)
@@ -292,43 +310,42 @@ class FilterConfig(BaseModel):
 
     @field_validator("ignored_products", mode="before")
     @classmethod
-    def _coerce_ignored(cls, v: Any) -> Any:
+    def _coerce_ignored(cls, value: Any) -> Any:
         """Allow env-var shorthand: plain ID strings become objects."""
-        if isinstance(v, list):
-            return [{"id": entry} if isinstance(entry, str) else entry for entry in v]
-        return v
+        if isinstance(value, list):
+            return [{"id": entry} if isinstance(entry, str) else entry for entry in value]
+        return value
 
     @field_validator("ignored_keywords", mode="before")
     @classmethod
-    def _coerce_keywords(cls, v: Any) -> Any:
+    def _coerce_keywords(cls, value: Any) -> Any:
         """Allow env-var shorthand: a single comma-separated string becomes a list."""
-        if isinstance(v, str):
-            return [k.strip() for k in v.split(",") if k.strip()]
-        return v
+        if isinstance(value, str):
+            return [keyword.strip() for keyword in value.split(",") if keyword.strip()]
+        return value
 
     @model_validator(mode="after")
-    def _migrate_watched_urls(self) -> "FilterConfig":
+    def _migrate_watched_urls(self) -> FilterConfig:
         """Auto-migrate legacy ``watched_urls`` to ``watched_variants``."""
-        if not self.watched_urls:
-            return self
         for url in self.watched_urls:
             fields = parse_uniqlo_url(url)
-            if not fields["id"]:
-                continue
-            self.watched_variants.append(WatchedVariant(
-                url=url, **fields,
-            ))
+            if fields["id"]:
+                self.watched_variants.append(WatchedVariant(url=url, **fields))
         self.watched_urls = []
         return self
 
 
 class TelegramChannelConfig(BaseModel):
+    """Telegram Bot API credentials."""
+
     enabled: bool = False
     bot_token: str = ""
     chat_id: str = ""
 
 
 class EmailChannelConfig(BaseModel):
+    """SMTP settings for email notifications."""
+
     enabled: bool = False
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
@@ -340,16 +357,14 @@ class EmailChannelConfig(BaseModel):
 
 
 class ChannelsConfig(BaseModel):
+    """All notification channel settings."""
+
     telegram: TelegramChannelConfig = Field(default_factory=TelegramChannelConfig)
     email: EmailChannelConfig = Field(default_factory=EmailChannelConfig)
 
 
 AlertReason = Literal["new", "new_variant", "restocked", "price_drop", "price_rise"]
-_DEFAULT_ALERT_REASONS: tuple[AlertReason, ...] = (
-    "new",
-    "new_variant",
-    "price_drop",
-)
+_DEFAULT_ALERT_REASONS: tuple[AlertReason, ...] = ("new", "new_variant", "price_drop")
 
 
 class NotificationConfig(BaseModel):
@@ -369,16 +384,14 @@ class NotificationConfig(BaseModel):
 
     @field_validator("alert_reasons", mode="before")
     @classmethod
-    def _normalise_alert_reasons(cls, v: Any) -> Any:
+    def _normalise_alert_reasons(cls, value: Any) -> Any:
         """Accept comma-separated/env-style values and normalise labels."""
-        if v is None:
-            return v
-        if isinstance(v, str):
-            items = [item.strip() for item in v.split(",")]
-        elif isinstance(v, list):
-            items = v
+        if isinstance(value, str):
+            items: list[Any] = value.split(",")
+        elif isinstance(value, list):
+            items = value
         else:
-            return v
+            return value
         return [
             str(item).strip().lower().replace("-", "_").replace(" ", "_")
             for item in items
@@ -387,27 +400,31 @@ class NotificationConfig(BaseModel):
 
     @field_validator("alert_reasons")
     @classmethod
-    def _dedupe_alert_reasons(cls, v: list[AlertReason]) -> list[AlertReason]:
-        return list(dict.fromkeys(v))
+    def _dedupe_alert_reasons(cls, value: list[AlertReason]) -> list[AlertReason]:
+        """Drop repeated reasons, keeping the first occurrence."""
+        return list(dict.fromkeys(value))
 
 
 class QuietHoursConfig(BaseModel):
-    """Suppress API calls and notifications during a daily time window."""
+    """A daily window during which periodic checks are skipped."""
+
     enabled: bool = False
     start: str = "01:00"
     end: str = "08:00"
 
-    @model_validator(mode="after")
-    def _validate_times(self) -> "QuietHoursConfig":
-        import time as _time
-        for label, value in [("start", self.start), ("end", self.end)]:
-            try:
-                _time.strptime(value, "%H:%M")
-            except ValueError:
-                raise ValueError(
-                    f"quiet_hours.{label} must be HH:MM (got {value!r})"
-                )
-        return self
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _normalise_time(cls, value: Any, info: ValidationInfo) -> str:
+        return _coerce_time(value, f"quiet_hours.{info.field_name}")
+
+    def is_active(self, moment: time) -> bool:
+        """True when *moment* falls inside the enabled window (which may wrap midnight)."""
+        if not self.enabled:
+            return False
+        start, end = _parse_time(self.start), _parse_time(self.end)
+        if start <= end:
+            return start <= moment < end
+        return moment >= start or moment < end
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +514,9 @@ SUPPORTED_COUNTRIES: dict[str, str] = {
     "sg/en": "Singapore",
 }
 
+#: The API client ID uses ISO codes where the storefront path does not.
+_CLIENT_ID_COUNTRY_OVERRIDES: dict[str, str] = {"uk": "gb"}
+
 
 def capabilities_for(country_code: str) -> CountryCapabilities:
     """Return the API capabilities for *country_code* (e.g. ``"de"``)."""
@@ -504,6 +524,8 @@ def capabilities_for(country_code: str) -> CountryCapabilities:
 
 
 class AppConfig(BaseModel):
+    """The complete application configuration."""
+
     uniqlo: UniqloConfig = Field(default_factory=UniqloConfig)
     filters: FilterConfig = Field(default_factory=FilterConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
@@ -512,7 +534,7 @@ class AppConfig(BaseModel):
     port: int = 8000
 
     @model_validator(mode="after")
-    def _normalise_gender(self) -> "AppConfig":
+    def _normalise_gender(self) -> AppConfig:
         self.filters.gender = [gender.upper() for gender in self.filters.gender]
         return self
 
@@ -529,17 +551,21 @@ class AppConfig(BaseModel):
 
     @property
     def base_url(self) -> str:
-        return f"https://www.uniqlo.com/{self.country_code}/api/commerce/v5/{self.lang_code}/products"
-
-    _CLIENT_ID_COUNTRY_OVERRIDES: dict[str, str] = {"uk": "gb"}
+        """Commerce API products endpoint for the configured storefront."""
+        return (
+            f"https://www.uniqlo.com/{self.country_code}"
+            f"/api/commerce/v5/{self.lang_code}/products"
+        )
 
     @property
     def client_id(self) -> str:
-        country = self._CLIENT_ID_COUNTRY_OVERRIDES.get(self.country_code, self.country_code)
+        """Value of the ``x-fr-clientid`` header the API expects."""
+        country = _CLIENT_ID_COUNTRY_OVERRIDES.get(self.country_code, self.country_code)
         return f"uq.{country}.web-spa"
 
     @property
     def product_page_base(self) -> str:
+        """Storefront product page prefix, e.g. ``https://www.uniqlo.com/de/de/products``."""
         return f"https://www.uniqlo.com/{self.uniqlo.country}/products"
 
     @property
@@ -553,6 +579,11 @@ class AppConfig(BaseModel):
         if not self.server_url:
             return ""
         return f"{self.server_url.rstrip('/')}:{self.port}"
+
+
+# ---------------------------------------------------------------------------
+# YAML persistence
+# ---------------------------------------------------------------------------
 
 
 def _transplant_seq_comments(
@@ -613,52 +644,68 @@ def _transplant_seq_comments(
         break
 
 
-def _deep_update_yaml(target: dict, source: dict) -> None:
-    """Recursively merge *source* into *target*, preserving YAML comments.
+def _placeholder_matches(current: object, value: object) -> bool:
+    """True when *current* is a ``${VAR}`` template that still resolves to *value*."""
+    if not isinstance(current, str) or not _ENV_VAR_RE.search(current):
+        return False
+    resolved = _substitute_env_vars(current, warn=False)
+    if isinstance(value, str):
+        return resolved == value
+    try:
+        return yaml.safe_load(resolved) == value
+    except yaml.YAMLError:
+        return False
 
-    ruamel.yaml attaches comments that appear between the end of a block
-    sequence and the next mapping key to internal comment structures on
-    the sequence or its last item.  When we replace a sequence value with
-    a new ``CommentedSeq`` of plain dicts those comments would be lost, so
-    we transplant them to the replacement sequence.
+
+def _deep_update_yaml(target: dict[str, Any], source: dict[str, Any]) -> None:
+    """Recursively merge *source* into the loaded YAML *target*, preserving comments.
+
+    Lists are replaced wholesale, with the comments ruamel.yaml attaches to
+    a block sequence's tail transplanted onto the replacement (see
+    :func:`_transplant_seq_comments`).  Scalars written as ``${VAR}``
+    placeholders are kept whenever the placeholder still resolves to the
+    value being saved, so env-supplied secrets are never written back in
+    plain text.
     """
     for key, value in source.items():
-        if isinstance(value, dict) and isinstance(target.get(key), dict):
-            _deep_update_yaml(target[key], value)
+        current = target.get(key)
+        if isinstance(value, dict) and isinstance(current, dict):
+            _deep_update_yaml(current, value)
         elif isinstance(value, list):
-            old = target.get(key)
             new_seq = CommentedSeq(value)
-            if isinstance(old, CommentedSeq):
-                _transplant_seq_comments(old, new_seq)
+            if isinstance(current, CommentedSeq):
+                _transplant_seq_comments(current, new_seq)
             target[key] = new_seq
-        else:
+        elif not _placeholder_matches(current, value):
             target[key] = value
 
 
 def _write_yaml(data: dict[str, Any], path: Path) -> None:
-    """Write config to YAML, preserving existing comments when possible."""
+    """Write *data* to *path*, merging into the existing YAML to keep its comments.
+
+    The document is rendered in memory first so a serialisation error can
+    never leave a truncated file behind.  (It is not written via a temp file
+    plus rename: that fails on single-file Docker bind mounts.)
+    """
     yaml_writer = YAML()
     yaml_writer.preserve_quotes = True
 
+    to_write: Any = data
     if path.exists():
         existing = yaml_writer.load(path.read_text(encoding="utf-8"))
         if isinstance(existing, dict):
             _deep_update_yaml(existing, data)
             to_write = existing
-        else:
-            to_write = data
-    else:
-        to_write = data
 
-    with path.open("w", encoding="utf-8") as output:
-        yaml_writer.dump(to_write, output)
+    buffer = io.StringIO()
+    yaml_writer.dump(to_write, buffer)
+    path.write_text(buffer.getvalue(), encoding="utf-8")
     logger.debug("Configuration written to %s", path)
 
 
 def save_config(config: AppConfig, path: Path | str | None = None) -> None:
-    """Persist a validated configuration to YAML."""
-    config_path = Path(path) if path else _DEFAULT_CONFIG_PATH
-    _write_yaml(config.model_dump(), config_path)
+    """Persist *config* to YAML (:func:`config_path` by default)."""
+    _write_yaml(config.model_dump(), Path(path) if path else config_path())
 
 
 def load_config(
@@ -666,30 +713,30 @@ def load_config(
     *,
     apply_env_overrides: bool = True,
 ) -> AppConfig:
-    """Load and validate configuration.
+    """Load and validate the configuration (:func:`config_path` by default).
 
     Resolution order (later wins):
 
     1. Pydantic defaults
-    2. ``config.yaml`` (with ``${VAR}`` placeholder substitution)
+    2. The YAML file (with ``${VAR}`` placeholder substitution)
     3. Environment variables (``UNIQLO_COUNTRY``, ``FILTER_GENDER``, …)
        — only when *apply_env_overrides* is ``True`` (the default).
 
     Set *apply_env_overrides* to ``False`` when reloading after a web-UI
     save so that the persisted YAML is the sole source of truth.
     """
-    config_path = Path(path) if path else _DEFAULT_CONFIG_PATH
+    config_file = Path(path) if path else config_path()
 
-    if config_path.exists():
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        resolved: dict = _resolve_env_vars(raw)  # type: ignore[assignment]
+    resolved: dict[str, Any] = {}
+    if config_file.exists():
+        raw = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"{config_file} must contain a YAML mapping at the top level")
+        resolved = _resolve_env_vars(raw)  # type: ignore[assignment]
     else:
-        logger.info("No config file at %s — building config from env vars", config_path)
-        resolved = {}
+        logger.info("No config file at %s — building config from env vars", config_file)
 
     if apply_env_overrides:
-        env_overrides = _config_from_env()
-        if env_overrides:
-            resolved = _deep_merge(resolved, env_overrides)
+        resolved = _deep_merge(resolved, _config_from_env())
 
     return AppConfig.model_validate(resolved)
