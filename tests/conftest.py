@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from uniqlo_sales_alerter import config as config_module
 from uniqlo_sales_alerter.config import AppConfig
 from uniqlo_sales_alerter.models.products import SaleItem
+from uniqlo_sales_alerter.services import sale_checker as sale_checker_module
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
 
 _SAMPLE_BASE_URL = "https://www.uniqlo.com/de/de/products/E123456-000/00?colorDisplayCode=00"
+
+
+@dataclass(frozen=True)
+class IsolatedPaths:
+    """Per-test locations of the default config and state files."""
+
+    config_file: Path
+    state_file: Path
+
+
+@pytest.fixture(autouse=True)
+def isolated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedPaths:
+    """Point the default config and state files at a per-test temp dir.
+
+    Keeps tests from reading or overwriting the developer's real
+    ``config.yaml`` / ``.seen_variants.json`` in the working directory.
+    """
+    paths = IsolatedPaths(
+        config_file=tmp_path / "config.yaml",
+        state_file=tmp_path / ".seen_variants.json",
+    )
+    monkeypatch.setattr(config_module, "_DEFAULT_CONFIG_PATH", paths.config_file)
+    monkeypatch.setattr(sale_checker_module, "_DEFAULT_STATE_PATH", paths.state_file)
+    return paths
 
 
 def sample_deal(**overrides) -> SaleItem:

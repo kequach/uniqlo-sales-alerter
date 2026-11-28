@@ -6,13 +6,22 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from uniqlo_sales_alerter.config import (
     AppConfig,
+    WatchedVariant,
     _coerce,
     _config_from_env,
     _deep_merge,
     load_config,
+    parse_uniqlo_url,
+    save_config,
+)
+
+_WATCH_URL = (
+    "https://www.uniqlo.com/de/de/products/E483045-000/00"
+    "?colorDisplayCode=70&sizeDisplayCode=003"
 )
 
 
@@ -316,3 +325,149 @@ class TestLoadConfigEnvVars:
         assert cfg.uniqlo.check_interval_minutes == 60
         assert cfg.notifications.channels.telegram.enabled is True
         assert cfg.notifications.channels.telegram.bot_token == "tok"
+
+
+class TestParseUniqloUrl:
+    @pytest.mark.parametrize("url,expected", [
+        pytest.param(
+            _WATCH_URL,
+            {"id": "E483045-000", "price_group": "00", "color": "70", "size": "003"},
+            id="display_code_style",
+        ),
+        pytest.param(
+            "https://www.uniqlo.com/ph/en/products/E465185-000"
+            "?colorCode=COL09&sizeCode=SMA003",
+            {"id": "E465185-000", "price_group": "00", "color": "09", "size": "003"},
+            id="legacy_code_style",
+        ),
+        pytest.param(
+            "https://www.uniqlo.com/de/de/products/E100000-000/01?colorDisplayCode=09",
+            {"id": "E100000-000", "price_group": "01", "color": "09", "size": ""},
+            id="price_group_without_size",
+        ),
+        pytest.param(
+            "https://www.uniqlo.com/de/de/feature/sale/men",
+            {"id": "", "price_group": "00", "color": "", "size": ""},
+            id="not_a_product_url",
+        ),
+    ])
+    def test_parse(self, url, expected):
+        assert parse_uniqlo_url(url) == expected
+
+
+class TestWatchedAndIgnoredEntries:
+    def test_watched_url_fills_variant_fields(self):
+        cfg = AppConfig.model_validate({"filters": {"watched_variants": [{"url": _WATCH_URL}]}})
+        variant = cfg.filters.watched_variants[0]
+        assert (variant.id, variant.price_group, variant.color, variant.size) == (
+            "E483045-000", "00", "70", "003",
+        )
+
+    def test_legacy_watched_urls_migrate_to_variants(self):
+        cfg = AppConfig.model_validate({"filters": {"watched_urls": [_WATCH_URL]}})
+        assert [variant.id for variant in cfg.filters.watched_variants] == ["E483045-000"]
+        assert "watched_urls" not in cfg.model_dump()["filters"]
+
+    def test_ignored_product_id_shorthand(self):
+        cfg = AppConfig.model_validate({"filters": {"ignored_products": ["E100000-000"]}})
+        assert cfg.filters.ignored_products[0].id == "E100000-000"
+
+    def test_ignored_product_id_from_url(self):
+        cfg = AppConfig.model_validate({"filters": {"ignored_products": [{"url": _WATCH_URL}]}})
+        assert cfg.filters.ignored_products[0].id == "E483045-000"
+
+
+class TestScheduledChecks:
+    @pytest.mark.parametrize("raw,expected", [
+        pytest.param([480], ["08:00"], id="yaml_sexagesimal_int"),
+        pytest.param(["12:00", " 18:30 "], ["12:00", "18:30"], id="strings_trimmed"),
+        pytest.param(["", "07:15"], ["07:15"], id="blank_skipped"),
+    ])
+    def test_normalised(self, raw, expected):
+        cfg = AppConfig.model_validate({"uniqlo": {"scheduled_checks": raw}})
+        assert cfg.uniqlo.scheduled_checks == expected
+
+    @pytest.mark.parametrize("raw", [["25:00"], ["noon"], [1500]])
+    def test_invalid_rejected(self, raw):
+        with pytest.raises(ValidationError):
+            AppConfig.model_validate({"uniqlo": {"scheduled_checks": raw}})
+
+    def test_unquoted_yaml_time_is_loaded_as_hh_mm(self, tmp_path: Path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text('uniqlo:\n  scheduled_checks: [8:00, "18:00"]\n')
+        cfg = load_config(config_file, apply_env_overrides=False)
+        assert cfg.uniqlo.scheduled_checks == ["08:00", "18:00"]
+
+
+class TestQuietHoursValidation:
+    @pytest.mark.parametrize("field", ["start", "end"])
+    def test_invalid_time_rejected(self, field):
+        with pytest.raises(ValidationError):
+            AppConfig.model_validate({"quiet_hours": {field: "1am"}})
+
+
+class TestSaveConfig:
+    def test_round_trip(self, tmp_path: Path):
+        cfg = AppConfig.model_validate({
+            "uniqlo": {"country": "uk/en", "scheduled_checks": ["08:00"]},
+            "filters": {
+                "gender": ["women"],
+                "sizes": {"clothing": ["M"], "shoes": ["42.5"]},
+                "watched_variants": [{"url": _WATCH_URL, "name": "Satin Rock"}],
+                "ignored_products": [{"id": "E100000-000"}],
+                "ignored_keywords": ["oxford"],
+            },
+            "notifications": {"alert_reasons": ["new", "restocked"]},
+        })
+        path = tmp_path / "config.yaml"
+        save_config(cfg, path)
+        assert load_config(path, apply_env_overrides=False).model_dump() == cfg.model_dump()
+
+    def test_preserves_comments_around_replaced_lists(self, tmp_path: Path):
+        path = tmp_path / "config.yaml"
+        path.write_text(textwrap.dedent("""\
+            # Top-level comment
+            uniqlo:
+              # Country comment
+              country: "de/de"
+            filters:
+              # Watched comment
+              watched_variants:
+              - id: E100000-000
+                color: '09'
+                size: '003'
+
+              # Ignored comment
+              ignored_products: []
+
+              # Keywords comment
+              ignored_keywords:
+              - oxford
+
+            # Server comment
+            server_url: ""
+        """), encoding="utf-8")
+
+        cfg = load_config(path, apply_env_overrides=False)
+        cfg.filters.watched_variants.append(
+            WatchedVariant(id="E200000-000", color="01", size="004"),
+        )
+        cfg.filters.ignored_keywords.append("hemd")
+        save_config(cfg, path)
+
+        text = path.read_text(encoding="utf-8")
+        for comment in (
+            "# Top-level comment", "# Country comment", "# Watched comment",
+            "# Ignored comment", "# Keywords comment", "# Server comment",
+        ):
+            assert comment in text, f"{comment!r} was dropped on save"
+        reloaded = load_config(path, apply_env_overrides=False)
+        assert [variant.id for variant in reloaded.filters.watched_variants] == [
+            "E100000-000", "E200000-000",
+        ]
+        assert reloaded.filters.ignored_keywords == ["oxford", "hemd"]
+
+    def test_legacy_watched_urls_key_not_written(self, tmp_path: Path):
+        path = tmp_path / "config.yaml"
+        save_config(AppConfig.model_validate({"filters": {"watched_urls": [_WATCH_URL]}}), path)
+        assert "watched_urls" not in path.read_text(encoding="utf-8")
