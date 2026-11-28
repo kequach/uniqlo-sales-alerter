@@ -873,8 +873,8 @@ __COUNTRY_OPTIONS__
   }
 
   /* ── size chip state & helpers ────────────────── */
-  var _pantsChips = [];
-  var _shoesChips = [];
+  /* Looked up by kind when an event fires: populate() replaces the arrays. */
+  var _sizeChips = { pants: [], shoes: [] };
 
   function _collectCheckboxes(name) {
     var vals = [];
@@ -888,21 +888,22 @@ __COUNTRY_OPTIONS__
     $(containerId).innerHTML = _chipsHtml(arr, "data-idx");
   }
 
-  function _initSizeDropdown(selectId, chipsId, arr) {
-    var sel = $(selectId);
+  function _initSizeDropdown(kind) {
+    var sel = $("sizes-" + kind + "-select");
+    var chipsId = "sizes-" + kind + "-chips";
     sel.addEventListener("change", function () {
+      var chips = _sizeChips[kind];
       var v = sel.value;
-      if (!v || arr.indexOf(v) !== -1) { sel.value = ""; return; }
-      arr.push(v);
-      _renderChips(chipsId, arr);
       sel.value = "";
+      if (!v || chips.indexOf(v) !== -1) return;
+      chips.push(v);
+      _renderChips(chipsId, chips);
     });
     $(chipsId).addEventListener("click", function (e) {
       var x = e.target.closest(".chip-x");
       if (!x) return;
-      var idx = parseInt(x.getAttribute("data-idx"), 10);
-      arr.splice(idx, 1);
-      _renderChips(chipsId, arr);
+      _sizeChips[kind].splice(parseInt(x.getAttribute("data-idx"), 10), 1);
+      _renderChips(chipsId, _sizeChips[kind]);
     });
   }
 
@@ -1190,10 +1191,10 @@ __COUNTRY_OPTIONS__
     document.querySelectorAll('input[name="size-clothing"]').forEach(function (cb) {
       cb.checked = clothing.indexOf(cb.value) !== -1;
     });
-    _pantsChips = (sz.pants || []).slice();
-    _renderChips("sizes-pants-chips", _pantsChips);
-    _shoesChips = (sz.shoes || []).slice();
-    _renderChips("sizes-shoes-chips", _shoesChips);
+    _sizeChips.pants = (sz.pants || []).slice();
+    _sizeChips.shoes = (sz.shoes || []).slice();
+    _renderChips("sizes-pants-chips", _sizeChips.pants);
+    _renderChips("sizes-shoes-chips", _sizeChips.shoes);
     $("sizes-one-size").checked = !!sz.one_size;
 
     _renderLists(cfg);
@@ -1265,8 +1266,8 @@ __COUNTRY_OPTIONS__
         min_sale_percentage: parseFloat(val("min-sale")) || 0,
         sizes: {
           clothing: _collectCheckboxes("size-clothing"),
-          pants:    _pantsChips.slice(),
-          shoes:    _shoesChips.slice(),
+          pants:    _sizeChips.pants.slice(),
+          shoes:    _sizeChips.shoes.slice(),
           one_size: checked("sizes-one-size")
         },
         watched_variants: _watchedVariants,
@@ -1316,8 +1317,8 @@ __COUNTRY_OPTIONS__
   });
 
   /* ── init ────────────────────────────────────── */
-  _initSizeDropdown("sizes-pants-select", "sizes-pants-chips", _pantsChips);
-  _initSizeDropdown("sizes-shoes-select", "sizes-shoes-chips", _shoesChips);
+  _initSizeDropdown("pants");
+  _initSizeDropdown("shoes");
   $("scheduled-check-add").addEventListener("keydown", function(e) {
     if (e.key === "Enter") { e.preventDefault(); addScheduledCheck(); }
   });
