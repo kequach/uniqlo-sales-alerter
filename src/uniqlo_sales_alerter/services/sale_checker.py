@@ -4,14 +4,13 @@ Delegates to focused modules:
 
 - :mod:`~.filters` — product filtering pipeline
 - :mod:`~.stock` — real-time stock verification
-- :mod:`~.state` — seen-variant persistence for new-deal detection
+- :mod:`~.state` — seen-variant persistence and change classification
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,6 +18,7 @@ from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
 from uniqlo_sales_alerter.models.products import (
     ChangeReason,
     SaleCheckResult,
+    SaleItem,
     UniqloProduct,
 )
 from uniqlo_sales_alerter.services.filters import apply_filters
@@ -43,22 +43,34 @@ _REASON_CONFIG_MAP: dict[str, ChangeReason] = {
 }
 
 
-def _notify_reasons_from_config(reason_names: list[str]) -> frozenset[ChangeReason]:
-    """Map configured reason keys to internal change reasons."""
-    return frozenset(_REASON_CONFIG_MAP[name] for name in reason_names)
+def _has_notify_reason(item: SaleItem, notify_reasons: frozenset[ChangeReason]) -> bool:
+    """True when any variant of *item* carries a notification-worthy reason."""
+    return any(
+        reason in notify_reasons
+        for reasons in item.variant_changes
+        for reason in reasons
+    )
 
 
-def _has_notify_reason(item, notify_reasons: frozenset[ChangeReason]) -> bool:
-    """True when *item* has at least one variant whose change list
-    contains a notification-worthy reason."""
-    for reasons in item.variant_changes:
-        if any(r in notify_reasons for r in reasons):
-            return True
-    return False
+def _index_watched(
+    variants: list[WatchedVariant],
+) -> dict[str, list[WatchedVariant]]:
+    """Group watched variants by upper-cased product ID, skipping ID-less entries.
+
+    An empty ID would prefix-match *every* product, so such entries (e.g. a
+    watched URL that isn't a product page) are ignored with a warning.
+    """
+    by_product: dict[str, list[WatchedVariant]] = {}
+    for wv in variants:
+        if not wv.id:
+            logger.warning("Ignoring watched variant without a product ID: %r", wv.url)
+            continue
+        by_product.setdefault(wv.id.upper(), []).append(wv)
+    return by_product
 
 
 class SaleChecker:
-    """Fetches products, filters for matching deals, and caches results."""
+    """Runs sale checks: fetch, filter, verify stock, classify changes, persist."""
 
     def __init__(
         self,
@@ -70,43 +82,37 @@ class SaleChecker:
         self._client = UniqloClient(config)
         self.last_result: SaleCheckResult | None = None
 
-        self._watched_ids, self._watched_by_product = self._index_watched(
-            config.filters.watched_variants,
-        )
-        self._ignored_ids: set[str] = {
-            p.id.upper() for p in config.filters.ignored_products
-        }
-        self._ignored_keywords: list[str] = [
-            kw.lower() for kw in config.filters.ignored_keywords if kw.strip()
+        filters = config.filters
+        self._watched_by_product = _index_watched(filters.watched_variants)
+        self._watched_ids = set(self._watched_by_product)
+        self._ignored_ids = {entry.id.upper() for entry in filters.ignored_products if entry.id}
+        if len(self._ignored_ids) < len(filters.ignored_products):
+            logger.warning("Ignoring ignored-product entries without a product ID")
+        self._ignored_keywords = [
+            keyword.lower() for keyword in filters.ignored_keywords if keyword.strip()
         ]
-        self._notify_reasons = _notify_reasons_from_config(
-            config.notifications.alert_reasons,
-        )
 
+        notifications = config.notifications
+        self._notify_reasons = frozenset(
+            _REASON_CONFIG_MAP[name] for name in notifications.alert_reasons
+        )
         self._state = SeenVariantStore(
             state_file or _DEFAULT_STATE_PATH,
-            suppress_low_stock=config.notifications.suppress_low_stock_alerts,
-            low_stock_threshold=config.notifications.low_stock_threshold,
-            retention_days=config.notifications.state_retention_days,
+            suppress_low_stock=notifications.suppress_low_stock_alerts,
+            low_stock_threshold=notifications.low_stock_threshold,
+            retention_days=notifications.state_retention_days,
         )
-        # Change classification ALWAYS uses the on-disk snapshot so
-        # NEW/PRICE_DROP/RESTOCKED tags reflect reality across restarts.
-        # ``notify_on`` only governs *what* gets dispatched, not how
-        # variants are classified.  For ``all_then_new`` we still want
-        # the first check after process startup to dispatch every
-        # currently matching deal as a catch-up batch — see
-        # ``_catch_up_pending`` below.
-        loaded = self._state.load()
-        self._disk_snapshot = loaded
-        self._prev_snapshot = loaded
-        self._seen_variants: set[str] = loaded.variants
-        self._catch_up_pending = (
-            config.notifications.notify_on == "all_then_new"
-        )
+        # Set when the state file could not be written; used instead of the
+        # (stale) file so change detection stays correct until it is fixed.
+        self._unsaved_snapshot: StateSnapshot | None = None
+        # Change classification always diffs against the persisted state, so
+        # NEW / PRICE_DROP / RESTOCKED tags stay honest across restarts.
+        # ``notify_on`` only decides what gets dispatched: for
+        # ``all_then_new`` the first check sends every matching deal as a
+        # catch-up batch.
+        self._catch_up_pending = notifications.notify_on == "all_then_new"
 
-        self._stock_verifier = StockVerifier(
-            self._client, config, self._watched_by_product,
-        )
+        self._stock_verifier = StockVerifier(self._client, config, self._watched_by_product)
 
     @property
     def http_client(self) -> UniqloClient:
@@ -122,98 +128,72 @@ class SaleChecker:
     # ------------------------------------------------------------------
 
     async def check(self) -> SaleCheckResult:
-        """Run a full sale check: fetch, filter, verify stock, detect new deals."""
+        """Run a full sale check: fetch, filter, verify stock, detect changes."""
         sale_products = await self._client.fetch_sale_products()
-        logger.debug("Fetched %d sale products from Uniqlo API", len(sale_products))
+        sale_pids = {product.product_id.upper() for product in sale_products}
+        all_products = await self._include_watched_products(sale_products, sale_pids)
+        matching = await self._verify_stock(self._apply_filters(all_products, sale_pids))
 
-        all_products = await self._include_watched_products(sale_products)
-        sale_pids = {p.product_id.upper() for p in sale_products}
-
-        matching = self._apply_filters(all_products, sale_pids)
-        matching = await self._verify_stock(matching)
-
-        current_variants: set[str] = set()
-        current_buckets: dict[str, str] = {}
-        for item in matching:
-            current_variants |= self._state.current_variant_keys(item)
-            current_buckets.update(self._state.current_stock_buckets(item))
-
-        # Annotate each item with per-variant change reasons using the
-        # *previous* snapshot (loaded once at construction time).
-        prev_seen = self._prev_snapshot.variants
-        prev_buckets = self._prev_snapshot.stock_buckets
-        for item in matching:
-            changes, prev_disc = self._state.classify_item(
-                item, prev_seen, prev_buckets,
-            )
+        previous = self._load_state()
+        classified = self._state.classify_items(matching, previous)
+        for item, (changes, previous_discount) in zip(matching, classified):
             item.variant_changes = changes
-            item.previous_discount = prev_disc
-
-        new_deals = [
-            item for item in matching
-            if _has_notify_reason(item, self._notify_reasons)
-        ]
-
-        # ``all_then_new``: on the first check after process startup,
-        # dispatch a full snapshot of currently matching deals.  This
-        # must still honour ``suppress_low_stock_alerts`` — a deal whose
-        # only variants are suppressed low-stock has no persistable keys
-        # and stays silent here, exactly as it would in steady state.
-        # (Using ``list(matching)`` instead would leak suppressed
-        # low-stock items on every restart/config-reload.)
-        if self._catch_up_pending:
-            new_deals = [
-                item for item in matching
-                if self._state.current_variant_keys(item)
-            ]
-            self._catch_up_pending = False
+            item.previous_discount = previous_discount
 
         result = SaleCheckResult(
-            total_products_scanned=len(sale_products),
+            total_products_scanned=len(all_products),
             total_on_sale=len(sale_products),
             matching_deals=matching,
-            new_deals=new_deals,
+            new_deals=self._deals_to_report(matching),
         )
-
-        # Persist updated state.  Variants observed this run get fresh
-        # buckets + timestamps; variants that disappeared but were known
-        # on disk get a one-time ``oos`` transition write so they can
-        # later be detected as RESTOCKED.
-        now_iso = datetime.now(timezone.utc).isoformat()
-        new_last_seen = dict(self._disk_snapshot.last_seen)
-        new_buckets = dict(self._disk_snapshot.stock_buckets)
-        for key, bucket in current_buckets.items():
-            new_buckets[key] = bucket
-            new_last_seen[key] = now_iso
-        observed = set(current_buckets)
-        for key, prior_bucket in self._disk_snapshot.stock_buckets.items():
-            if key in observed:
-                continue
-            if prior_bucket != "oos":
-                new_buckets[key] = "oos"
-                new_last_seen[key] = now_iso
-
-        snapshot = StateSnapshot(
-            variants=current_variants | self._disk_snapshot.variants,
-            stock_buckets=new_buckets,
-            last_seen=new_last_seen,
-        )
-        self._disk_snapshot = snapshot
-        self._prev_snapshot = snapshot
-        self._seen_variants = snapshot.variants
-        self._state.save(snapshot)
+        self._save_state(self._state.advance(previous, matching))
         self.last_result = result
         return result
 
+    def _deals_to_report(self, matching: list[SaleItem]) -> list[SaleItem]:
+        """Deals carrying an enabled change reason — or, on a catch-up, all of them.
+
+        The ``all_then_new`` catch-up still honours
+        ``suppress_low_stock_alerts``: a deal whose only variants are
+        suppressed low-stock has no persistable keys and stays silent,
+        exactly as it would in steady state.
+        """
+        if self._catch_up_pending:
+            self._catch_up_pending = False
+            return [item for item in matching if self._state.current_variant_keys(item)]
+        return [item for item in matching if _has_notify_reason(item, self._notify_reasons)]
+
+    def _load_state(self) -> StateSnapshot:
+        if self._unsaved_snapshot is not None:
+            return self._unsaved_snapshot
+        try:
+            return self._state.load()
+        except OSError as exc:
+            logger.error("Cannot read state file %s: %s", self._state.path, exc)
+            return StateSnapshot()
+
+    def _save_state(self, snapshot: StateSnapshot) -> None:
+        try:
+            self._state.save(snapshot)
+        except OSError as exc:
+            logger.error(
+                "Cannot write state file %s: %s — keeping state in memory, so "
+                "deals may be re-sent as new after a restart",
+                self._state.path, exc,
+            )
+            self._unsaved_snapshot = snapshot
+        else:
+            self._unsaved_snapshot = None
+
     # ------------------------------------------------------------------
-    # Delegation methods
+    # Pipeline steps (patched in tests to isolate the stages)
     # ------------------------------------------------------------------
 
     def _apply_filters(
         self,
         products: list[UniqloProduct],
         sale_product_ids: set[str] | None = None,
-    ) -> list:
+    ) -> list[SaleItem]:
         """Delegate to :func:`filters.apply_filters`."""
         return apply_filters(
             products,
@@ -225,62 +205,23 @@ class SaleChecker:
             sale_product_ids=sale_product_ids,
         )
 
-    async def _verify_stock(self, items: list) -> list:
+    async def _verify_stock(self, items: list[SaleItem]) -> list[SaleItem]:
         """Delegate to :meth:`StockVerifier.verify`."""
         return await self._stock_verifier.verify(items)
 
-    def _variant_keys(self, item) -> set[str]:
-        """Delegate to :meth:`SeenVariantStore.current_variant_keys`."""
-        return self._state.current_variant_keys(item)
-
-    def _save_state(self, variants: set[str]) -> None:
-        """Persist *variants* using the existing sidecars.
-
-        Kept for backward compatibility with tests that drive the store
-        directly; production code calls :meth:`SeenVariantStore.save`
-        with a full :class:`StateSnapshot`.
-        """
-        self._state.save(StateSnapshot(
-            variants=variants,
-            stock_buckets=self._disk_snapshot.stock_buckets,
-            last_seen=self._disk_snapshot.last_seen,
-        ))
-
-    # ------------------------------------------------------------------
-    # Watched product helpers
-    # ------------------------------------------------------------------
-
     async def _include_watched_products(
-        self, sale_products: list[UniqloProduct],
+        self, sale_products: list[UniqloProduct], sale_pids: set[str],
     ) -> list[UniqloProduct]:
-        """Fetch any watched products missing from the sale results."""
-        all_products: list[UniqloProduct] = list(sale_products)
-        if not self._watched_ids:
-            return all_products
-
-        sale_pids = {p.product_id.upper() for p in sale_products}
-        missing_upper = self._watched_ids - sale_pids
-        if not missing_upper:
-            return all_products
-
-        to_fetch: set[str] = set()
-        for pid_upper in missing_upper:
-            for wv in self._watched_by_product.get(pid_upper, []):
-                to_fetch.add(wv.id)
-        watched_extra = await self._client.fetch_products_by_ids(sorted(to_fetch))
+        """Append watched products that are missing from the sale feed."""
+        missing_ids = sorted({
+            wv.id
+            for pid in self._watched_ids - sale_pids
+            for wv in self._watched_by_product[pid]
+        })
+        if not missing_ids:
+            return list(sale_products)
+        watched_extra = await self._client.fetch_products_by_ids(missing_ids)
         logger.debug(
-            "Fetched %d watched product(s) not currently on sale",
-            len(watched_extra),
+            "Fetched %d watched product(s) not currently on sale", len(watched_extra),
         )
-        all_products.extend(watched_extra)
-        return all_products
-
-    @staticmethod
-    def _index_watched(
-        variants: list[WatchedVariant],
-    ) -> tuple[set[str], dict[str, list[WatchedVariant]]]:
-        """Index watched variants into a product-ID set and per-product map."""
-        by_product: dict[str, list[WatchedVariant]] = {}
-        for wv in variants:
-            by_product.setdefault(wv.id.upper(), []).append(wv)
-        return set(by_product.keys()), by_product
+        return [*sale_products, *watched_extra]

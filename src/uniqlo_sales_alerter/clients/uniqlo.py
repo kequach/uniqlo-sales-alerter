@@ -23,7 +23,9 @@ MAX_RETRIES = 3
 TIMEOUT_SECONDS = 20
 MAX_CONNECTIONS = 10
 
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+_RATE_LIMITED = 429
+_RETRYABLE_STATUS_CODES = frozenset({_RATE_LIMITED, 500, 502, 503, 504})
 _DEFAULT_RATE_LIMIT_WAIT = 5.0
 _MAX_RATE_LIMIT_WAIT = 60.0
 _HTTP_FAILURE_PARAMS = {"httpFailure": "true"}
@@ -46,7 +48,11 @@ def _backoff_seconds(attempt: int, *, jitter: bool = True) -> float:
 
 
 def _retry_after(response: curl_requests.Response) -> float | None:
-    """Parse the ``Retry-After`` header (seconds or HTTP-date) into seconds."""
+    """Parse a numeric ``Retry-After`` header into seconds (capped).
+
+    HTTP-date values are not supported and yield ``None``, like a missing
+    header.
+    """
     value = response.headers.get("retry-after")
     if value is None:
         return None
@@ -54,6 +60,12 @@ def _retry_after(response: curl_requests.Response) -> float | None:
         return min(float(value), _MAX_RATE_LIMIT_WAIT)
     except ValueError:
         return None
+
+
+def _is_rate_limit(error: CurlRequestException | None) -> bool:
+    """True when *error* is an HTTP 429 response."""
+    response = getattr(error, "response", None)
+    return response is not None and response.status_code == _RATE_LIMITED
 
 
 class UniqloClient:
@@ -69,8 +81,8 @@ class UniqloClient:
     (matching the system ``curl`` binary, and *not* browser-impersonated)
     passes reliably.
 
-    All requests go through :meth:`_request` which handles retries for
-    transient errors (5xx) and rate limits (429) with ``Retry-After``
+    All requests go through :meth:`_request`, which retries transient errors
+    (5xx, network failures) and rate limits (429) with ``Retry-After``
     support and jittered exponential backoff.
     """
 
@@ -78,7 +90,7 @@ class UniqloClient:
         self._config = config
         self._base_url = config.base_url
         self._headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "User-Agent": _USER_AGENT,
             "Accept": "application/json",
             "x-fr-clientid": config.client_id,
         }
@@ -110,82 +122,67 @@ class UniqloClient:
         params: dict[str, Any] | None = None,
         label: str = "",
     ) -> curl_requests.Response:
-        """GET *url* with automatic retry on 429 / 5xx.
+        """GET *url*, retrying rate limits (429), 5xx responses and network errors.
 
-        Respects the ``Retry-After`` header when present; otherwise falls
-        back to jittered exponential backoff.  Raises after all retries
-        are exhausted.
+        Non-retryable HTTP errors (e.g. 404) raise immediately; the last
+        error is raised once all :data:`MAX_RETRIES` attempts are used up.
         """
         client = await self._ensure_client()
-        last_exc: Exception | None = None
+        target = label or url
+        last_error: CurlRequestException | None = None
 
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 resp = await client.get(url, params=params)
-
+            except CurlRequestException as exc:
+                last_error = exc
+                wait = _backoff_seconds(attempt)
+                logger.warning(
+                    "Request error on %s — attempt %d/%d, retrying in %.1fs: %s",
+                    target, attempt, MAX_RETRIES, wait, exc,
+                )
+            else:
                 if resp.status_code not in _RETRYABLE_STATUS_CODES:
                     resp.raise_for_status()
                     return resp
-
-                # Retryable HTTP status ----------------------------------
-                wait: float
-                if resp.status_code == 429:
-                    wait = (
-                        _retry_after(resp)
-                        or _DEFAULT_RATE_LIMIT_WAIT
-                    )
-                    msg = (
-                        f"  [Rate limit] 429 on {label or url} — "
-                        f"attempt {attempt}/{MAX_RETRIES}, "
-                        f"retrying in {wait:.0f}s"
-                    )
-                    print(msg)
-                    logger.warning("%s", msg.strip())
-                else:
-                    wait = _backoff_seconds(attempt)
-                    logger.warning(
-                        "HTTP %d on %s — attempt %d/%d, "
-                        "retrying in %.1fs",
-                        resp.status_code,
-                        label or url,
-                        attempt,
-                        MAX_RETRIES,
-                        wait,
-                    )
-
-                last_exc = CurlHTTPError(
-                    f"HTTP Error {resp.status_code}", 0, resp,
-                )
-
-            except CurlHTTPError:
-                # Non-retryable status (e.g. 404) — propagate immediately
-                # rather than treating it as a transient connection error.
-                raise
-            except CurlRequestException as exc:
-                wait = _backoff_seconds(attempt)
-                logger.warning(
-                    "Request error on %s — attempt %d/%d, "
-                    "retrying in %.1fs: %s",
-                    label or url, attempt, MAX_RETRIES, wait, exc,
-                )
-                last_exc = exc
+                last_error = CurlHTTPError(f"HTTP Error {resp.status_code}", 0, resp)
+                wait = self._retry_wait(resp, attempt, target)
 
             if attempt < MAX_RETRIES:
                 await asyncio.sleep(wait)
 
-        if (
-            isinstance(last_exc, CurlHTTPError)
-            and last_exc.response is not None
-            and last_exc.response.status_code == 429
-        ):
+        if _is_rate_limit(last_error):
             print(
-                f"  [Rate limit] Gave up on {label or url} "
+                f"  [Rate limit] Gave up on {target} "
                 f"after {MAX_RETRIES} attempts — still throttled.",
             )
-        logger.error(
-            "All %d retries exhausted for %s", MAX_RETRIES, label or url,
+        logger.error("All %d retries exhausted for %s", MAX_RETRIES, target)
+        assert last_error is not None  # the loop always runs at least once
+        raise last_error
+
+    @staticmethod
+    def _retry_wait(resp: curl_requests.Response, attempt: int, target: str) -> float:
+        """Return how long to wait before retrying *resp*, and report the retry.
+
+        Rate limits are also printed to stdout because they usually explain
+        a slow check to whoever is watching the console.
+        """
+        if resp.status_code == _RATE_LIMITED:
+            wait = _retry_after(resp) or _DEFAULT_RATE_LIMIT_WAIT
+            message = (
+                f"[Rate limit] 429 on {target} — attempt {attempt}/{MAX_RETRIES}, "
+                f"retrying in {wait:.0f}s"
+            )
+            print(f"  {message}")
+            logger.warning("%s", message)
+            return wait
+
+        wait = _backoff_seconds(attempt)
+        logger.warning(
+            "HTTP %d on %s — attempt %d/%d, retrying in %.1fs",
+            resp.status_code, target, attempt, MAX_RETRIES, wait,
         )
-        raise last_exc  # type: ignore[misc]
+        return wait
 
     # ------------------------------------------------------------------
     # Public API
@@ -223,14 +220,8 @@ class UniqloClient:
             counts[label] = count
 
         parts = " + ".join(f"{count} {source}" for source, count in counts.items())
-        logger.info(
-            "Fetched %s = %d unique sale candidates", parts, len(merged),
-        )
+        logger.info("Fetched %s = %d unique sale candidates", parts, len(merged))
         return merged
-
-    async def fetch_all_products(self) -> list[UniqloProduct]:
-        """Fetch every product from the catalogue, handling pagination."""
-        return await self._fetch_all()
 
     async def fetch_products_by_ids(
         self, product_ids: list[str],
@@ -244,48 +235,39 @@ class UniqloClient:
 
     async def fetch_product_l2s(
         self, product_id: str, price_group: str,
-    ) -> list[dict]:
-        """Fetch L2 variants (color × size) for a single product."""
-        url = (
-            f"{self._base_url}/{product_id}"
-            f"/price-groups/{price_group}"
-        )
+    ) -> list[dict[str, Any]]:
+        """Fetch L2 variants (colour × size) for a single product.
+
+        Returns an empty list when the request fails.
+        """
+        url = f"{self._base_url}/{product_id}/price-groups/{price_group}"
         try:
             resp = await self._request(
-                url,
-                params=_HTTP_FAILURE_PARAMS,
-                label=f"L2s({product_id})",
+                url, params=_HTTP_FAILURE_PARAMS, label=f"L2s({product_id})",
             )
-            data = resp.json()
-            return data.get("result", {}).get("l2s", [])
-        except Exception:
-            logger.exception("Failed to fetch L2s for %s", product_id)
+            return resp.json().get("result", {}).get("l2s", [])
+        except (CurlRequestException, ValueError) as exc:
+            logger.warning("Failed to fetch L2s for %s: %s", product_id, exc)
             return []
 
     async def fetch_variant_stock(
         self, product_id: str, price_group: str,
-    ) -> dict[str, dict]:
+    ) -> dict[str, dict[str, Any]]:
         """Fetch per-variant stock for a product.
 
         Returns a mapping of ``l2Id`` → stock info dict with at least
-        ``statusCode`` (``IN_STOCK``, ``LOW_STOCK``, or ``STOCK_OUT``).
+        ``statusCode`` (``IN_STOCK``, ``LOW_STOCK``, or ``STOCK_OUT``), or an
+        empty dict when the request fails.
         """
-        url = (
-            f"{self._base_url}/{product_id}"
-            f"/price-groups/{price_group}/stock"
-        )
+        url = f"{self._base_url}/{product_id}/price-groups/{price_group}/stock"
         try:
             resp = await self._request(
-                url,
-                params=_HTTP_FAILURE_PARAMS,
-                label=f"stock({product_id})",
+                url, params=_HTTP_FAILURE_PARAMS, label=f"stock({product_id})",
             )
-            data = resp.json()
-            return data.get("result", {})
-        except Exception:
-            logger.exception(
-                "Failed to fetch stock for %s (pg=%s)",
-                product_id, price_group,
+            return resp.json().get("result", {})
+        except (CurlRequestException, ValueError) as exc:
+            logger.warning(
+                "Failed to fetch stock for %s (pg=%s): %s", product_id, price_group, exc,
             )
             return {}
 
@@ -296,54 +278,52 @@ class UniqloClient:
     async def _fetch_all(
         self, extra_params: dict[str, str] | None = None,
     ) -> list[UniqloProduct]:
-        """Fetch every page of the products listing for *extra_params*."""
-        all_products: list[UniqloProduct] = []
-        offset = 0
+        """Fetch every page of the products listing for *extra_params*.
 
-        while True:
-            page = await self._fetch_page(offset, extra_params)
-            if page is None:
-                break
+        The first page reveals the total, after which the remaining pages
+        are fetched concurrently (bounded by :data:`MAX_CONNECTIONS`).  A
+        failed page is skipped rather than truncating everything after it.
+        """
+        first_page = await self._fetch_page(0, extra_params)
+        if first_page is None:
+            return []
 
-            all_products.extend(page.result.items)
-            total = page.result.pagination.total
-            offset += PAGE_SIZE
-            logger.debug("Fetched %d / %d products", len(all_products), total)
+        products = list(first_page.result.items)
+        total = first_page.result.pagination.total
+        remaining_pages = await asyncio.gather(
+            *(
+                self._fetch_page(offset, extra_params)
+                for offset in range(PAGE_SIZE, total, PAGE_SIZE)
+            ),
+        )
+        for page in remaining_pages:
+            if page is not None:
+                products.extend(page.result.items)
 
-            if offset >= total:
-                break
-
-        return all_products
+        logger.debug("Fetched %d / %d products", len(products), total)
+        return products
 
     async def _fetch_page(
         self,
         offset: int,
         extra_params: dict[str, str] | None = None,
     ) -> UniqloApiResponse | None:
+        """Fetch one listing page; ``None`` when the request or payload is unusable."""
         params: dict[str, Any] = {
             "offset": offset,
             "limit": PAGE_SIZE,
             **_HTTP_FAILURE_PARAMS,
+            **(extra_params or {}),
         }
-        if extra_params:
-            params.update(extra_params)
-
         try:
             resp = await self._request(
-                self._base_url,
-                params=params,
-                label=f"page(offset={offset})",
+                self._base_url, params=params, label=f"page(offset={offset})",
             )
             data = resp.json()
-
             if data.get("status") != "ok":
                 logger.error("API returned non-ok status: %s", data)
                 return None
-
             return UniqloApiResponse.model_validate(data)
-
-        except Exception:
-            logger.exception(
-                "Failed to fetch page at offset %d", offset,
-            )
+        except (CurlRequestException, ValueError) as exc:
+            logger.error("Failed to fetch page at offset %d: %s", offset, exc)
             return None

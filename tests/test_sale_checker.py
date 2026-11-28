@@ -9,9 +9,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from uniqlo_sales_alerter.config import AppConfig
-from uniqlo_sales_alerter.models.products import ChangeReason, StockVariant, UniqloProduct
+from uniqlo_sales_alerter.models.products import (
+    ChangeReason,
+    StockVariant,
+    UniqloProduct,
+    stock_bucket,
+)
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
-from uniqlo_sales_alerter.services.state import SeenVariantStore
+from uniqlo_sales_alerter.services.state import SeenVariantStore, StateSnapshot
 from uniqlo_sales_alerter.services.stock import pick_in_stock_variant
 
 from .conftest import make_raw_product, noop_verify, noop_watched_fetch, sample_deal
@@ -53,10 +58,6 @@ class TestUniqloProduct:
     def test_main_image_url(self, image_url, expected):
         p = _product(make_raw_product(image_url=image_url))
         assert p.main_image_url == expected
-
-    def test_size_names(self):
-        p = _product(make_raw_product(sizes=["XS", "S", "M"]))
-        assert p.size_names == ["XS", "S", "M"]
 
 
 class TestSaleCheckerFiltering:
@@ -750,7 +751,6 @@ class TestSaleCheckerCheck:
         state_file.write_text("not valid json!!!", encoding="utf-8")
 
         checker = SaleChecker(sale_config, state_file=state_file)
-        assert checker._seen_variants == set()
 
         products = [_product(_raw("E001"))]
         with (
@@ -1202,10 +1202,12 @@ class TestWatchedProductFetch:
             ) as mock_fetch_ids,
             noop_verify(checker),
         ):
-            await checker.check()
+            result = await checker.check()
 
         ids_requested = mock_fetch_ids.call_args[0][0]
         assert ids_requested.count("E777-001") == 1
+        assert result.total_products_scanned == 1, "watched extras count as scanned"
+        assert result.total_on_sale == 0
 
 
 class TestUnknownDiscountFiltering:
@@ -1267,7 +1269,7 @@ class TestUnknownDiscountFiltering:
 
 
 class TestVariantKeys:
-    """Unit tests for the _variant_keys helper."""
+    """Unit tests for SeenVariantStore.current_variant_keys."""
 
     @pytest.mark.parametrize("deal_kwargs,expected_keys", [
         pytest.param(
@@ -1324,10 +1326,9 @@ class TestVariantKeys:
             id="unknown_discount_fallback",
         ),
     ])
-    def test_variant_keys(self, default_config, deal_kwargs, expected_keys):
-        checker = SaleChecker(default_config)
-        item = sample_deal(**deal_kwargs)
-        assert checker._variant_keys(item) == expected_keys
+    def test_variant_keys(self, tmp_path: Path, deal_kwargs, expected_keys):
+        store = SeenVariantStore(tmp_path / "state.json")
+        assert store.current_variant_keys(sample_deal(**deal_kwargs)) == expected_keys
 
 
 class TestLowStockSuppression:
@@ -1346,68 +1347,65 @@ class TestLowStockSuppression:
         "https://x.com/products/E001/00?colorDisplayCode=09&sizeDisplayCode=005",
     ]
 
-    def _checker(
-        self, *, suppress: bool, threshold: int = 5,
-    ) -> SaleChecker:
-        cfg = AppConfig.model_validate({
-            "notifications": {
-                "suppress_low_stock_alerts": suppress,
-                "low_stock_threshold": threshold,
-            },
-        })
-        return SaleChecker(cfg)
+    @staticmethod
+    def _store(*, suppress: bool, threshold: int = 5) -> SeenVariantStore:
+        return SeenVariantStore(
+            Path("unused.json"),
+            suppress_low_stock=suppress,
+            low_stock_threshold=threshold,
+        )
 
     def test_toggle_off_keys_unchanged(self):
         """Classic behaviour: low-stock variants still produce keys."""
-        checker = self._checker(suppress=False, threshold=5)
+        store = self._store(suppress=False, threshold=5)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
             available_sizes=["M"], product_urls=self._URLS,
             stock_quantities=[3], stock_statuses=["IN_STOCK"],
         )
-        assert checker._variant_keys(item) == {"E001:09:004:60"}
+        assert store.current_variant_keys(item) == {"E001:09:004:60"}
 
     def test_toggle_on_suppresses_low_stock_key(self):
         """Low-stock variant must not appear in the key set."""
-        checker = self._checker(suppress=True, threshold=5)
+        store = self._store(suppress=True, threshold=5)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
             available_sizes=["M"], product_urls=self._URLS,
             stock_quantities=[3], stock_statuses=["IN_STOCK"],
         )
-        assert checker._variant_keys(item) == set()
+        assert store.current_variant_keys(item) == set()
 
     def test_toggle_on_keeps_non_low_variants(self):
         """Only low-stock variants are filtered; healthy ones survive."""
-        checker = self._checker(suppress=True, threshold=5)
+        store = self._store(suppress=True, threshold=5)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
             available_sizes=["M", "L"], product_urls=self._URLS_MULTI,
             stock_quantities=[3, 20], stock_statuses=["IN_STOCK", "IN_STOCK"],
         )
-        assert checker._variant_keys(item) == {"E001:09:005:60"}
+        assert store.current_variant_keys(item) == {"E001:09:005:60"}
 
     def test_toggle_on_respects_threshold_precedence(self):
         """API LOW_STOCK is ignored when user threshold is set."""
-        checker = self._checker(suppress=True, threshold=5)
+        store = self._store(suppress=True, threshold=5)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
             available_sizes=["M"], product_urls=self._URLS,
             stock_quantities=[42], stock_statuses=["LOW_STOCK"],
         )
         # qty 42 > threshold 5 → not low → key kept.
-        assert checker._variant_keys(item) == {"E001:09:004:60"}
+        assert store.current_variant_keys(item) == {"E001:09:004:60"}
 
     def test_toggle_on_uses_api_fallback_when_threshold_zero(self):
         """Threshold 0 falls back to API flag for low-stock determination."""
-        checker = self._checker(suppress=True, threshold=0)
+        store = self._store(suppress=True, threshold=0)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
             available_sizes=["M"], product_urls=self._URLS,
             stock_quantities=[42], stock_statuses=["LOW_STOCK"],
         )
         # API says low → key filtered out.
-        assert checker._variant_keys(item) == set()
+        assert store.current_variant_keys(item) == set()
 
 
 class TestNewDealDedup:
@@ -1433,16 +1431,23 @@ class TestNewDealDedup:
             stock_quantities=[qty], stock_statuses=["IN_STOCK"],
         )
 
+    @staticmethod
+    def _store(cfg: AppConfig, state_file: Path) -> SeenVariantStore:
+        return SeenVariantStore(
+            state_file,
+            suppress_low_stock=cfg.notifications.suppress_low_stock_alerts,
+            low_stock_threshold=cfg.notifications.low_stock_threshold,
+        )
+
     def _run_check(
         self, cfg: AppConfig, item, state_file: Path,
     ) -> tuple[set[str], list[str]]:
         """Simulate one check cycle; return (new_seen_set, new_deal_keys)."""
-        checker = SaleChecker(cfg, state_file=state_file)
-        seen_before = checker._seen_variants
-        keys = checker._variant_keys(item)
-        new_keys = sorted(keys - seen_before)
-        checker._save_state(keys)
-        return keys, new_keys
+        store = self._store(cfg, state_file)
+        seen_before = store.load().variants
+        keys = store.current_variant_keys(item)
+        store.save(StateSnapshot(variants=keys))
+        return keys, sorted(keys - seen_before)
 
     def test_qty_fluctuation_above_threshold_does_not_retrigger(
         self, tmp_path: Path,
@@ -1465,7 +1470,7 @@ class TestNewDealDedup:
         self._run_check(cfg, self._build_item(20), state)
         # OOS run: item missing from matching → keys for this item not in current.
         # We simulate by having an empty matching set: just clear state.
-        SaleChecker(cfg, state_file=state)._save_state(set())
+        self._store(cfg, state).save(StateSnapshot())
         # Restock at low level — toggle must suppress.
         _, new_keys = self._run_check(cfg, self._build_item(2), state)
         assert new_keys == [], "low-stock restock must be suppressed"
@@ -1477,7 +1482,7 @@ class TestNewDealDedup:
         cfg = self._cfg(suppress=False, threshold=5)
         state = tmp_path / ".seen.json"
         self._run_check(cfg, self._build_item(20), state)
-        SaleChecker(cfg, state_file=state)._save_state(set())
+        self._store(cfg, state).save(StateSnapshot())
         _, new_keys = self._run_check(cfg, self._build_item(2), state)
         assert new_keys, "without the toggle, any restock should retrigger"
 
@@ -1734,5 +1739,94 @@ class TestChangeClassification:
         )
         assert "E999:01:001:30" not in data["variants"]
 
+    @pytest.mark.asyncio
+    async def test_failed_stock_lookup_does_not_fake_a_restock(self, tmp_path: Path):
+        """Unknown stock keeps the recorded bucket instead of marking the variant OOS."""
+        state = tmp_path / "s.json"
+        cfg = self._cfg(alert_reasons=["new", "new_variant", "restocked", "price_drop"])
+        await self._run(cfg, self._item(discount=40), state)
+        unknown_stock = sample_deal(
+            product_id="E001", discount_percentage=40, sale_price=60,
+            available_sizes=["M"], product_urls=[self._URL_M],
+        )
+        await self._run(cfg, unknown_stock, state)
+        assert json.loads(state.read_text(encoding="utf-8"))["stock_buckets"] == {
+            "E001:09:004": "in",
+        }
+
+        result = await self._run(cfg, self._item(discount=40), state)
+        assert result.new_deals == []
+        assert ChangeReason.RESTOCKED not in result.matching_deals[0].variant_changes[0]
 
 
+class TestStockBucket:
+    @pytest.mark.parametrize("qty,status,threshold,expected", [
+        (5, "IN_STOCK", 3, "in"),
+        (2, "IN_STOCK", 3, "low"),
+        (0, "IN_STOCK", 3, "in"),
+        (0, "LOW_STOCK", 0, "low"),
+        (99, "LOW_STOCK", 3, "in"),
+        (0, "STOCK_OUT", 3, "oos"),
+        (0, "", 3, None),
+    ], ids=[
+        "healthy",
+        "below_threshold",
+        "in_stock_without_quantity",
+        "api_low_flag_when_threshold_disabled",
+        "user_threshold_overrides_api_flag",
+        "stock_out",
+        "unknown",
+    ])
+    def test_stock_bucket(self, qty, status, threshold, expected):
+        assert stock_bucket(qty, status, threshold) == expected
+
+
+class TestStateFileFailures:
+    @pytest.mark.asyncio
+    async def test_unwritable_state_file_keeps_state_in_memory(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        """If the state file can't be written, deals are not re-sent every check."""
+        sale_config.notifications.notify_on = "new_deals"
+        state_dir = tmp_path / "state-as-directory"
+        state_dir.mkdir()
+        checker = SaleChecker(sale_config, state_file=state_dir)
+        with (
+            patch.object(
+                checker._client, "fetch_sale_products",
+                new_callable=AsyncMock, return_value=[_product(_raw("E001"))],
+            ),
+            noop_verify(checker),
+            noop_watched_fetch(checker),
+        ):
+            first = await checker.check()
+            second = await checker.check()
+
+        assert len(first.new_deals) == 1
+        assert second.new_deals == []
+
+
+class TestEntriesWithoutProductId:
+    """An empty product ID would prefix-match every product; such entries are skipped."""
+
+    def test_watched_entry_without_id_watches_nothing(self):
+        config = AppConfig.model_validate({
+            "filters": {
+                "gender": ["men"],
+                "min_sale_percentage": 40,
+                "watched_variants": [{"url": "https://www.uniqlo.com/de/de/feature/sale/men"}],
+            },
+        })
+        result = SaleChecker(config)._apply_filters([_product(_raw("E001", promo=90))])
+        assert result == [], "a 10%-off product must not be treated as watched"
+
+    def test_ignored_entry_without_id_ignores_nothing(self):
+        config = AppConfig.model_validate({
+            "filters": {
+                "gender": ["men"],
+                "min_sale_percentage": 40,
+                "ignored_products": [{"name": "forgot the id"}],
+            },
+        })
+        result = SaleChecker(config)._apply_filters([_product(_raw("E001"))])
+        assert [item.product_id for item in result] == ["E001"]

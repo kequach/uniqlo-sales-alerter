@@ -12,6 +12,7 @@ from uniqlo_sales_alerter.clients.uniqlo import (
     _retry_after,
 )
 from uniqlo_sales_alerter.config import AppConfig
+from uniqlo_sales_alerter.models.products import UniqloApiResponse
 
 from .conftest import make_api_response, make_raw_product
 from .curl_mock import FakeResponse, curl_mock
@@ -195,7 +196,7 @@ class TestSalePathsFetching:
         await client.aclose()
 
 
-class TestFetchAllProducts:
+class TestPagination:
     @pytest.mark.asyncio
     @curl_mock
     async def test_fetch_single_page(
@@ -205,13 +206,14 @@ class TestFetchAllProducts:
             make_raw_product(product_id=f"E{i:06d}-000") for i in range(3)
         ]
         response = make_api_response(products, total=3)
-        curl_mock.get(config.base_url).mock(
+        route = curl_mock.get(config.base_url).mock(
             return_value=FakeResponse(200, json=response)
         )
 
-        result = await client.fetch_all_products()
+        result = await client.fetch_sale_products()
         assert len(result) == 3
         assert result[0].product_id == "E000000-000"
+        assert route.call_count == 1
 
     @pytest.mark.asyncio
     @curl_mock
@@ -238,8 +240,34 @@ class TestFetchAllProducts:
             FakeResponse(200, json=page2_resp),
         ]
 
-        result = await client.fetch_all_products()
+        result = await client.fetch_sale_products()
         assert len(result) == 130
+        assert route.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_remaining_pages_fetched_after_first_and_failures_skipped(
+        self, client: UniqloClient,
+    ):
+        """Page 1 reveals the total; later pages are fetched and a failed one is skipped."""
+
+        def page(start: int, stop: int) -> UniqloApiResponse:
+            products = [make_raw_product(product_id=f"E{i:06d}-000") for i in range(start, stop)]
+            return UniqloApiResponse.model_validate(make_api_response(products, total=250))
+
+        pages = {0: page(0, 100), 100: None, 200: page(200, 250)}
+        requested: list[int] = []
+
+        async def fake_fetch_page(offset: int, extra_params=None):
+            requested.append(offset)
+            return pages[offset]
+
+        with patch.object(client, "_fetch_page", side_effect=fake_fetch_page):
+            result = await client.fetch_products_by_ids(["E000000-000"])
+
+        assert requested[0] == 0, "the first page must be fetched before the others"
+        assert sorted(requested) == [0, 100, 200]
+        assert len(result) == 150
+        assert result[-1].product_id == "E000249-000"
 
 
 class TestErrorHandling:
@@ -281,7 +309,7 @@ class TestErrorHandling:
             return_value=FakeResponse(200, json=response)
         )
 
-        await client.fetch_all_products()
+        await client.fetch_sale_products()
 
         assert route.called
         request = route.calls[0].request

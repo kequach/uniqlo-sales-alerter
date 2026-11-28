@@ -1,32 +1,36 @@
-"""Seen-variant state management for new-deal detection.
+"""Seen-variant state for new-deal and change detection.
 
-Tracks which product variants have been seen so that only genuinely new
-deals trigger notifications.  State is persisted to a JSON file on disk.
+Tracks which product variants have been seen — and at which discount and
+stock level — so notifications only fire for genuine changes.  State is
+persisted to a JSON file holding three structures:
 
-The file holds three structures, all keyed for fast probing:
-
-- ``variants``: set of ``product_id:color:size:discount`` keys (the
-  original "have we seen this exact price for this variant?" set).
+- ``variants``: set of ``product_id:color:size:discount`` keys ("have we
+  seen this variant at this price?").  Unknown-discount deals use the
+  literal ``sale`` instead of a percentage; deals without variant URLs
+  fall back to ``product_id:discount``.
 - ``stock_buckets``: per-variant ``"in" | "low" | "oos"`` keyed by
-  ``product_id:color:size`` (no discount suffix).  Used to detect
-  RESTOCKED transitions.
-- ``last_seen``: ISO-8601 UTC timestamp per ``product_id:color:size``
-  key, used to TTL-prune disappeared variants.
+  ``product_id:color:size``.  Used to detect RESTOCKED transitions.
+- ``last_seen``: ISO-8601 UTC timestamp per ``product_id:color:size``,
+  used to TTL-prune variants that sold out or stopped matching.
 
-Old files with just ``{"variants": [...]}`` load fine — missing sidecars
-default to empty dicts, classification falls back gracefully (no false
-tags on first upgraded run).
+Files holding only ``{"variants": [...]}`` (pre-1.6) still load: the
+missing sidecars default to empty, so the first run raises no false tags.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from uniqlo_sales_alerter.models.products import (
+    STOCK_IN,
+    STOCK_LOW,
+    STOCK_OOS,
     ChangeReason,
     SaleItem,
     is_low_stock,
@@ -36,10 +40,22 @@ from uniqlo_sales_alerter.models.products import (
 
 logger = logging.getLogger(__name__)
 
+_UNKNOWN_DISCOUNT_SUFFIX = "sale"
+
+#: ``(previous bucket, current bucket)`` pairs reported as RESTOCKED.
+_RESTOCK_TRANSITIONS = frozenset({
+    (STOCK_OOS, STOCK_IN),
+    (STOCK_OOS, STOCK_LOW),
+    (STOCK_LOW, STOCK_IN),
+})
+
+#: Per-variant change reasons plus the highest previously seen discount.
+VariantChanges = tuple[list[list[ChangeReason]], float | None]
+
 
 @dataclass(frozen=True, slots=True)
 class StateSnapshot:
-    """Loaded state from disk."""
+    """Persisted state: seen variant keys plus per-variant sidecars."""
 
     variants: set[str] = field(default_factory=set)
     stock_buckets: dict[str, str] = field(default_factory=dict)
@@ -47,42 +63,70 @@ class StateSnapshot:
 
 
 def _bucket_key(product_id: str, color: str, size: str) -> str:
-    """Stable variant key without discount suffix."""
+    """Stable variant key without the discount suffix."""
     return f"{product_id}:{color}:{size}"
 
 
 def _discount_suffix(discount: float, known: bool) -> str:
     """Format the discount portion of a variant set-key."""
-    return f"{discount:g}" if known else "sale"
+    return f"{discount:g}" if known else _UNKNOWN_DISCOUNT_SUFFIX
 
 
-def _full_key(product_id: str, color: str, size: str, suffix: str) -> str:
-    return f"{product_id}:{color}:{size}:{suffix}"
+def _split_variant_key(variant_key: str) -> tuple[str, str]:
+    """Split ``pid:color:size:discount`` into ``("pid:color:size", "discount")``."""
+    head, _, suffix = variant_key.rpartition(":")
+    return (head, suffix) if head else (variant_key, "")
 
 
-def _extract_discounts(keys: list[str]) -> list[float]:
-    """Parse the discount suffix off each ``pid:color:size:<discount>`` key.
+def _parse_discount(suffix: str) -> float | None:
+    """Numeric discount of a key suffix; ``None`` for ``sale`` or garbage."""
+    if suffix == _UNKNOWN_DISCOUNT_SUFFIX:
+        return None
+    try:
+        return float(suffix)
+    except ValueError:
+        return None
 
-    Returns numeric discounts only; the ``"sale"`` placeholder is skipped
-    because it carries no comparable percentage.
+
+def _is_older_than(timestamp: str, cutoff: datetime) -> bool:
+    """True when ISO *timestamp* precedes *cutoff* (naive times count as UTC)."""
+    try:
+        moment = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment < cutoff
+
+
+@dataclass(frozen=True, slots=True)
+class _SeenIndex:
+    """Previously seen variant keys, indexed for constant-time lookups.
+
+    Classification probes the seen-set for every variant of every deal;
+    scanning all keys with ``startswith`` each time made a check
+    O(variants × seen keys).
     """
-    out: list[float] = []
-    for k in keys:
-        parts = k.rsplit(":", 1)
-        if len(parts) != 2:
-            continue
-        suffix = parts[1]
-        if suffix == "sale":
-            continue
-        try:
-            out.append(float(suffix))
-        except ValueError:
-            continue
-    return out
+
+    product_ids: frozenset[str]
+    discounts_by_variant: dict[str, list[float]]
+
+    @classmethod
+    def build(cls, seen: Iterable[str]) -> _SeenIndex:
+        product_ids: set[str] = set()
+        discounts: defaultdict[str, list[float]] = defaultdict(list)
+        for key in seen:
+            product_ids.add(key.split(":", 1)[0])
+            variant, suffix = _split_variant_key(key)
+            seen_discounts = discounts[variant]  # registers the variant even for "sale"
+            discount = _parse_discount(suffix)
+            if discount is not None:
+                seen_discounts.append(discount)
+        return cls(frozenset(product_ids), dict(discounts))
 
 
 class SeenVariantStore:
-    """Manages variant state on disk: seen-keys set + per-variant sidecars.
+    """Persists seen-variant state and diffs each check against it.
 
     A variant-set key has the form ``product_id:color:size:discount`` and
     uniquely identifies a purchasable variant at a specific price point.
@@ -103,20 +147,27 @@ class SeenVariantStore:
         self._low_stock_threshold = low_stock_threshold
         self._retention_days = retention_days
 
+    @property
+    def path(self) -> Path:
+        """Location of the JSON state file."""
+        return self._path
+
     # ------------------------------------------------------------------
     # Disk I/O
     # ------------------------------------------------------------------
 
     def load(self) -> StateSnapshot:
-        """Load previously persisted state.  Returns empty snapshot when
-        the file is missing or corrupt."""
+        """Load persisted state; an empty snapshot when missing or corrupt."""
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             logger.debug("No state file at %s — starting fresh", self._path)
             return StateSnapshot()
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, UnicodeDecodeError):
             logger.warning("Corrupt state file %s — starting fresh", self._path)
+            return StateSnapshot()
+        if not isinstance(data, dict):
+            logger.warning("Unexpected state file layout in %s — starting fresh", self._path)
             return StateSnapshot()
 
         return StateSnapshot(
@@ -126,12 +177,12 @@ class SeenVariantStore:
         )
 
     def save(self, snapshot: StateSnapshot) -> None:
-        """Persist *snapshot* to disk, pruning expired ``oos`` entries.
+        """Persist *snapshot*, pruning variants not seen within the retention window.
 
-        Only variants currently in the ``oos`` bucket whose ``last_seen``
-        timestamp is older than :attr:`_retention_days` are dropped.
-        Currently-observed variants (``in``/``low``) are never pruned, so
-        long-running deals never re-trigger as ``NEW``.
+        Only variants that are out of stock (or have no recorded stock) and
+        whose ``last_seen`` is older than the retention window are dropped;
+        variants that are still observed are never pruned, so long-running
+        deals never re-trigger as ``NEW``.
         """
         pruned = self._prune(snapshot)
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,184 +192,188 @@ class SeenVariantStore:
             "stock_buckets": dict(sorted(pruned.stock_buckets.items())),
             "last_seen": dict(sorted(pruned.last_seen.items())),
         }
-        self._path.write_text(
-            json.dumps(payload, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        self._path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         logger.debug(
             "Saved %d variant keys, %d stock buckets to %s",
             len(pruned.variants), len(pruned.stock_buckets), self._path,
         )
 
     def _prune(self, snapshot: StateSnapshot) -> StateSnapshot:
-        """Drop ``oos`` entries whose ``last_seen`` is older than the TTL."""
         if self._retention_days <= 0:
             return snapshot
         cutoff = datetime.now(timezone.utc) - timedelta(days=self._retention_days)
-        dropped_keys: set[str] = set()
-        for key, bucket in snapshot.stock_buckets.items():
-            if bucket != "oos":
-                continue
-            ts_raw = snapshot.last_seen.get(key)
-            if not ts_raw:
-                continue
-            try:
-                ts = datetime.fromisoformat(ts_raw)
-            except ValueError:
-                continue
-            if ts < cutoff:
-                dropped_keys.add(key)
-
-        if not dropped_keys:
+        expired = {
+            key for key, timestamp in snapshot.last_seen.items()
+            if snapshot.stock_buckets.get(key, STOCK_OOS) == STOCK_OOS
+            and _is_older_than(timestamp, cutoff)
+        }
+        if not expired:
             return snapshot
 
         logger.debug(
-            "Pruned %d stale oos variant(s) older than %d days",
-            len(dropped_keys), self._retention_days,
+            "Pruned %d stale variant(s) older than %d days",
+            len(expired), self._retention_days,
         )
-        keep_buckets = {
-            k: v for k, v in snapshot.stock_buckets.items()
-            if k not in dropped_keys
-        }
-        keep_seen = {
-            k: v for k, v in snapshot.last_seen.items()
-            if k not in dropped_keys
-        }
-        keep_variants = {
-            k for k in snapshot.variants
-            if _variant_key_bucket(k) not in dropped_keys
-        }
         return StateSnapshot(
-            variants=keep_variants,
-            stock_buckets=keep_buckets,
-            last_seen=keep_seen,
+            variants={
+                key for key in snapshot.variants
+                if _split_variant_key(key)[0] not in expired
+            },
+            stock_buckets={
+                key: bucket for key, bucket in snapshot.stock_buckets.items()
+                if key not in expired
+            },
+            last_seen={
+                key: timestamp for key, timestamp in snapshot.last_seen.items()
+                if key not in expired
+            },
         )
 
     # ------------------------------------------------------------------
-    # Current-run key/bucket extraction
+    # Per-item keys
     # ------------------------------------------------------------------
 
     def current_variant_keys(self, item: SaleItem) -> set[str]:
         """Extract ``product_id:color:size:discount`` keys from *item*.
 
-        When :attr:`_suppress_low_stock` is True, low-stock variants are
-        omitted so they stay "unseen" — the user is only alerted when
-        stock climbs back above the threshold.
+        When low-stock suppression is on, low-stock variants are omitted so
+        they stay "unseen" — the user is only alerted once stock climbs
+        back above the threshold.
         """
-        suffix = _discount_suffix(
-            item.discount_percentage, item.has_known_discount,
-        )
+        suffix = _discount_suffix(item.discount_percentage, item.has_known_discount)
         keys: set[str] = set()
-        saw_variant_url = False
-        for idx, url in enumerate(item.product_urls):
-            color, size = parse_variant_codes(url)
-            if not (color and size):
-                continue
-            saw_variant_url = True
-            if self._suppress_low_stock and self._variant_is_low(item, idx):
-                continue
-            keys.add(_full_key(item.product_id, color, size, suffix))
-        if not saw_variant_url:
+        has_variant_urls = False
+        for idx, color, size in self._variant_codes(item):
+            has_variant_urls = True
+            if not self._is_suppressed(item, idx):
+                keys.add(f"{_bucket_key(item.product_id, color, size)}:{suffix}")
+        if not has_variant_urls:
             keys.add(f"{item.product_id}:{suffix}")
         return keys
 
-    def current_stock_buckets(self, item: SaleItem) -> dict[str, str]:
-        """Extract per-variant stock buckets keyed by ``pid:color:size``."""
-        result: dict[str, str] = {}
+    @staticmethod
+    def _variant_codes(item: SaleItem) -> Iterator[tuple[int, str, str]]:
+        """Yield ``(index, color, size)`` for each variant URL carrying both codes."""
         for idx, url in enumerate(item.product_urls):
             color, size = parse_variant_codes(url)
-            if not (color and size):
-                continue
-            v = item.variant_at(idx)
-            result[_bucket_key(item.product_id, color, size)] = stock_bucket(
-                v.quantity, v.status, self._low_stock_threshold,
-            )
-        return result
+            if color and size:
+                yield idx, color, size
 
-    def _variant_is_low(self, item: SaleItem, idx: int) -> bool:
-        """True when the variant at *idx* is currently in low-stock state."""
-        v = item.variant_at(idx)
-        return is_low_stock(v.quantity, v.status, self._low_stock_threshold)
+    def _is_suppressed(self, item: SaleItem, idx: int) -> bool:
+        """True when low-stock suppression hides the variant at *idx*."""
+        if not self._suppress_low_stock:
+            return False
+        variant = item.variant_at(idx)
+        return is_low_stock(variant.quantity, variant.status, self._low_stock_threshold)
+
+    def _current_bucket(self, item: SaleItem, idx: int) -> str | None:
+        variant = item.variant_at(idx)
+        return stock_bucket(variant.quantity, variant.status, self._low_stock_threshold)
 
     # ------------------------------------------------------------------
     # Change classification
     # ------------------------------------------------------------------
+
+    def classify_items(
+        self, items: list[SaleItem], previous: StateSnapshot,
+    ) -> list[VariantChanges]:
+        """Classify every item against *previous* (see :meth:`classify_item`)."""
+        seen = _SeenIndex.build(previous.variants)
+        return [self._classify(item, seen, previous.stock_buckets) for item in items]
 
     def classify_item(
         self,
         item: SaleItem,
         prev_seen: set[str],
         prev_buckets: dict[str, str],
-    ) -> tuple[list[list[ChangeReason]], float | None]:
+    ) -> VariantChanges:
         """Return ``(variant_changes, previous_discount)`` for *item*.
 
-        ``variant_changes[i]`` lists every change reason applicable to
-        the variant at index *i*.  ``previous_discount`` is the highest
-        prior discount observed for any variant of this product (used by
+        ``variant_changes[i]`` lists every change reason applicable to the
+        variant at index *i*.  ``previous_discount`` is the highest prior
+        discount observed for any variant of this product (used by
         notification channels to render ``"PRICE DROP X% → Y%"``).
         """
-        pid = item.product_id
-        pid_prefix = f"{pid}:"
-        any_prior_variant = any(k.startswith(pid_prefix) for k in prev_seen)
+        return self._classify(item, _SeenIndex.build(prev_seen), prev_buckets)
+
+    def _classify(
+        self,
+        item: SaleItem,
+        seen: _SeenIndex,
+        prev_buckets: dict[str, str],
+    ) -> VariantChanges:
+        product_seen_before = item.product_id in seen.product_ids
         new_discount = item.discount_percentage if item.has_known_discount else None
+        previous_discounts: list[float] = []
+        changes: list[list[ChangeReason]] = [[] for _ in item.product_urls]
 
-        prev_discounts_for_item: list[float] = []
-        per_variant: list[list[ChangeReason]] = []
-
-        for idx, url in enumerate(item.product_urls):
-            color, size = parse_variant_codes(url)
-            reasons: list[ChangeReason] = []
-            if not (color and size):
-                per_variant.append(reasons)
+        for idx, color, size in self._variant_codes(item):
+            # Mirror current_variant_keys: a suppressed low-stock variant is
+            # never persisted, so tagging it would re-fire NEW on every run.
+            if self._is_suppressed(item, idx):
                 continue
-            # Mirror current_variant_keys: when low-stock suppression is
-            # on, a currently-low variant is deliberately kept out of the
-            # seen-set so it can re-alert once it climbs back above the
-            # threshold.  It must therefore emit no change reasons here
-            # either — otherwise it would fire as NEW on every run despite
-            # never being persisted.
-            if self._suppress_low_stock and self._variant_is_low(item, idx):
-                per_variant.append(reasons)
-                continue
-            bkey = _bucket_key(pid, color, size)
-            prefix = f"{pid}:{color}:{size}:"
-            prior_keys = [k for k in prev_seen if k.startswith(prefix)]
-            had_this_variant = bool(prior_keys)
-            prior_bucket = prev_buckets.get(bkey)
+            reasons = changes[idx]
+            key = _bucket_key(item.product_id, color, size)
+            prior_discounts = seen.discounts_by_variant.get(key)
 
-            v = item.variant_at(idx)
-            new_bucket = stock_bucket(
-                v.quantity, v.status, self._low_stock_threshold,
-            )
-
-            if not any_prior_variant:
+            if not product_seen_before:
                 reasons.append(ChangeReason.NEW)
-            elif not had_this_variant:
+            elif prior_discounts is None:
                 reasons.append(ChangeReason.NEW_VARIANT)
 
-            if had_this_variant and new_discount is not None:
-                prior_discounts = _extract_discounts(prior_keys)
-                if prior_discounts:
-                    prev_discounts_for_item.extend(prior_discounts)
-                    if new_discount > max(prior_discounts):
-                        reasons.append(ChangeReason.PRICE_DROP)
-                    elif new_discount < min(prior_discounts):
-                        reasons.append(ChangeReason.PRICE_RISE)
+            if prior_discounts and new_discount is not None:
+                previous_discounts.extend(prior_discounts)
+                if new_discount > max(prior_discounts):
+                    reasons.append(ChangeReason.PRICE_DROP)
+                elif new_discount < min(prior_discounts):
+                    reasons.append(ChangeReason.PRICE_RISE)
 
-            if (
-                prior_bucket == "oos" and new_bucket in ("in", "low")
-            ) or (
-                prior_bucket == "low" and new_bucket == "in"
-            ):
+            transition = (prev_buckets.get(key), self._current_bucket(item, idx))
+            if transition in _RESTOCK_TRANSITIONS:
                 reasons.append(ChangeReason.RESTOCKED)
 
-            per_variant.append(reasons)
+        previous_discount = max(previous_discounts) if previous_discounts else None
+        return changes, previous_discount
 
-        prev_discount = max(prev_discounts_for_item) if prev_discounts_for_item else None
-        return per_variant, prev_discount
+    # ------------------------------------------------------------------
+    # Snapshot update
+    # ------------------------------------------------------------------
 
+    def advance(
+        self,
+        previous: StateSnapshot,
+        items: list[SaleItem],
+        *,
+        now: datetime | None = None,
+    ) -> StateSnapshot:
+        """Return the snapshot to persist after a check that observed *items*.
 
-def _variant_key_bucket(variant_key: str) -> str:
-    """Strip the discount suffix from a ``pid:color:size:discount`` key."""
-    parts = variant_key.rsplit(":", 1)
-    return parts[0] if len(parts) == 2 else variant_key
+        Seen keys accumulate (only TTL pruning on save drops them).  Every
+        observed variant gets a fresh ``last_seen`` and, when its stock is
+        known, its current bucket — unknown stock keeps the recorded bucket
+        so a failed stock lookup can't fake a restock later.  Previously
+        tracked variants that were not observed are marked ``oos`` once,
+        which lets a later reappearance count as RESTOCKED.
+        """
+        now_iso = (now or datetime.now(timezone.utc)).isoformat()
+        variants = set(previous.variants)
+        buckets = dict(previous.stock_buckets)
+        last_seen = dict(previous.last_seen)
+        observed: set[str] = set()
+
+        for item in items:
+            variants |= self.current_variant_keys(item)
+            for idx, color, size in self._variant_codes(item):
+                key = _bucket_key(item.product_id, color, size)
+                observed.add(key)
+                last_seen[key] = now_iso
+                bucket = self._current_bucket(item, idx)
+                if bucket is not None:
+                    buckets[key] = bucket
+
+        for key, bucket in previous.stock_buckets.items():
+            if key not in observed and bucket != STOCK_OOS:
+                buckets[key] = STOCK_OOS
+                last_seen[key] = now_iso
+
+        return StateSnapshot(variants=variants, stock_buckets=buckets, last_seen=last_seen)

@@ -1,9 +1,8 @@
 """Product filtering pipeline.
 
-Each filter is an individual, named function with a clear docstring.
-Adding a new filter means writing one function and inserting a single
-``and`` clause in :func:`apply_filters`.  Watched products always
-bypass all filters.
+Each filter is an individual, named predicate.  Adding a new filter means
+writing one function and adding it to the rejection chain in
+:func:`apply_filters`.  Watched products always bypass all filters.
 """
 
 from __future__ import annotations
@@ -19,6 +18,9 @@ from uniqlo_sales_alerter.models.products import (
 
 if TYPE_CHECKING:
     from uniqlo_sales_alerter.config import AppConfig, FilterConfig, WatchedVariant
+
+_UNISEX = "UNISEX"
+_ONE_SIZE = "ONE SIZE"
 
 
 # ---------------------------------------------------------------------------
@@ -46,11 +48,8 @@ def _is_excluded(
     pid = product.product_id.upper()
     if any(pid.startswith(prefix) for prefix in ignored_ids):
         return True
-    if ignored_keywords:
-        name_lower = product.name.lower()
-        if any(keyword in name_lower for keyword in ignored_keywords):
-            return True
-    return False
+    name_lower = product.name.lower()
+    return any(keyword in name_lower for keyword in ignored_keywords)
 
 
 def _matches_gender(product: UniqloProduct, allowed: set[str]) -> bool:
@@ -61,7 +60,7 @@ def _matches_gender(product: UniqloProduct, allowed: set[str]) -> bool:
     if not allowed:
         return True
     gender = product.gender_category.upper()
-    return gender == "UNISEX" or gender in allowed
+    return gender == _UNISEX or gender in allowed
 
 
 def _matches_size(product: UniqloProduct, allowed: set[str]) -> bool:
@@ -74,21 +73,15 @@ def _matches_size(product: UniqloProduct, allowed: set[str]) -> bool:
     return any(size.name.upper() in allowed for size in product.sizes)
 
 
-def _meets_discount_threshold(
-    product: UniqloProduct,
-    min_pct: float,
-    has_known_discount: bool,
-) -> bool:
+def _meets_discount_threshold(product: UniqloProduct, min_pct: float) -> bool:
     """True when the product's discount meets the minimum threshold.
 
-    Items without a known discount (``promo >= base``, common in limited
-    countries) bypass this check entirely — they still appear, but the
-    ``has_known_discount`` flag tells notification channels to show a
-    generic "Sale" badge.
+    Items without a known discount (no promo below the base price, common
+    in limited countries) bypass this check entirely — they still appear,
+    and ``SaleItem.has_known_discount`` tells notification channels to
+    show a generic "Sale" badge.
     """
-    if not has_known_discount:
-        return True
-    return product.discount_percentage >= min_pct
+    return not product.is_on_sale or product.discount_percentage >= min_pct
 
 
 # ---------------------------------------------------------------------------
@@ -99,10 +92,9 @@ def _meets_discount_threshold(
 def build_size_filter(config: FilterConfig) -> set[str]:
     """Build a single set of all configured size names, normalised to upper case."""
     sizes = config.sizes
-    combined = [*sizes.clothing, *sizes.pants, *sizes.shoes]
-    all_names = {name.upper() for name in combined}
+    all_names = {name.upper() for name in (*sizes.clothing, *sizes.pants, *sizes.shoes)}
     if sizes.one_size:
-        all_names.add("ONE SIZE")
+        all_names.add(_ONE_SIZE)
     return all_names
 
 
@@ -162,50 +154,46 @@ def to_sale_item(
     flag from sale-feed membership.
     """
     matched = matching_sizes(product, size_filter)
+    sizes = [size.name for size in matched]
     urls = build_variant_urls(product, matched, config)
-
-    final_sizes = [size.name for size in matched]
-    final_urls = list(urls)
-    final_color_names = [""] * len(matched)
+    color_names = [""] * len(matched)
 
     if watched_variants:
         base = config.product_page_base
-        pid = product.product_id
-        pg = product.price_group
-        code_to_name = {size.display_code: size.name for size in product.sizes}
+        size_names = {size.display_code: size.name for size in product.sizes}
         for wv in watched_variants:
-            size_name = code_to_name.get(wv.size)
+            size_name = size_names.get(wv.size)
             if size_name is None:
                 continue
-            wv_url = build_product_url(base, pid, pg, wv.color, wv.size)
-            if size_name in final_sizes:
-                idx = final_sizes.index(size_name)
-                final_urls[idx] = wv_url
-                final_color_names[idx] = wv.color_name
+            url = build_product_url(
+                base, product.product_id, product.price_group, wv.color, wv.size,
+            )
+            if size_name in sizes:
+                idx = sizes.index(size_name)
+                urls[idx] = url
+                color_names[idx] = wv.color_name
             else:
-                final_sizes.append(size_name)
-                final_urls.append(wv_url)
-                final_color_names.append(wv.color_name)
+                sizes.append(size_name)
+                urls.append(url)
+                color_names.append(wv.color_name)
 
-    rating = product.rating
+    promo = product.prices.promo
     return SaleItem(
         product_id=product.product_id,
         name=product.name,
         original_price=product.prices.base.value,
-        sale_price=(
-            product.prices.promo.value if product.prices.promo else product.prices.base.value
-        ),
+        sale_price=promo.value if promo else product.prices.base.value,
         currency_symbol=product.currency_symbol,
         discount_percentage=product.discount_percentage,
         gender=product.gender_category,
-        available_sizes=final_sizes,
+        available_sizes=sizes,
         image_url=product.main_image_url,
         color_images=product.color_image_map,
-        product_urls=final_urls,
-        color_names=final_color_names,
+        product_urls=urls,
+        color_names=color_names,
         price_group=product.price_group,
-        rating_average=rating.get("average"),
-        rating_count=rating.get("count"),
+        rating_average=product.rating.get("average"),
+        rating_count=product.rating.get("count"),
         is_watched=is_watched,
         has_known_discount=product.is_on_sale or not in_sale_feed,
     )
@@ -228,9 +216,10 @@ def apply_filters(
 ) -> list[SaleItem]:
     """Apply all configured filters and return matching :class:`SaleItem` objects.
 
-    **Filter pipeline** (in evaluation order):
+    **Filter pipeline** (in evaluation order; the first failing predicate
+    rejects the product):
 
-    1. **Watched bypass** — watched products skip exclusion checks.
+    1. **Watched bypass** — watched products skip every check below.
     2. **Exclusion** — ignored product IDs and keyword matches.
     3. **Discount threshold** — ``min_sale_percentage`` (skipped for
        items without a known discount).
@@ -238,7 +227,7 @@ def apply_filters(
     5. **Size** — at least one available size must match.
 
     Adding a new filter: write a predicate function above, then add it
-    to the ``if is_watched or (...)`` condition below.
+    to the rejection chain below.
     """
     filter_cfg = config.filters
     gender_filter = {gender.upper() for gender in filter_cfg.gender}
@@ -252,30 +241,25 @@ def apply_filters(
 
     for product in products:
         watched = _is_watched(product.product_id, watched_ids)
-
-        if not watched and _is_excluded(product, ignored_ids, ignored_keywords):
+        if not watched and (
+            _is_excluded(product, ignored_ids, ignored_keywords)
+            or not _meets_discount_threshold(product, filter_cfg.min_sale_percentage)
+            or not _matches_gender(product, gender_filter)
+            or not _matches_size(product, size_filter)
+        ):
             continue
 
-        has_known_discount = product.is_on_sale
-        passes_discount = _meets_discount_threshold(
-            product, filter_cfg.min_sale_percentage, has_known_discount,
+        pid_upper = product.product_id.upper()
+        results.append(
+            to_sale_item(
+                product,
+                is_watched=watched,
+                size_filter=size_filter,
+                watched_variants=watched_by_product.get(pid_upper, []),
+                in_sale_feed=pid_upper in sale_pids,
+                config=config,
+            ),
         )
-        passes_gender = _matches_gender(product, gender_filter)
-        passes_size = _matches_size(product, size_filter)
-
-        if watched or (passes_discount and passes_gender and passes_size):
-            wv_list = watched_by_product.get(product.product_id.upper(), [])
-            in_sale_feed = product.product_id.upper() in sale_pids
-            results.append(
-                to_sale_item(
-                    product,
-                    is_watched=watched,
-                    size_filter=size_filter,
-                    watched_variants=wv_list,
-                    in_sale_feed=in_sale_feed,
-                    config=config,
-                ),
-            )
 
     results.sort(key=lambda item: item.discount_percentage, reverse=True)
     return results

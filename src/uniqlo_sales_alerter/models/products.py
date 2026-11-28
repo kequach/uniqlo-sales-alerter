@@ -6,14 +6,21 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from functools import lru_cache
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 _DEFAULT_CURRENCY = "€"
 _LOW_STOCK_STATUS = "LOW_STOCK"
+_AVAILABLE_STATUSES = frozenset({"IN_STOCK", _LOW_STOCK_STATUS})
 _ALPHA_PREFIX_RE = re.compile(r"^[A-Z]+")
+
+StockBucket = Literal["in", "low", "oos"]
+STOCK_IN: StockBucket = "in"
+STOCK_LOW: StockBucket = "low"
+STOCK_OOS: StockBucket = "oos"
 
 
 class ChangeReason(str, Enum):
@@ -24,26 +31,10 @@ class ChangeReason(str, Enum):
     PRICE_DROP = "PRICE_DROP"
     PRICE_RISE = "PRICE_RISE"
     RESTOCKED = "RESTOCKED"
-    # Backward-compatible alias: low-stock -> healthy is now RESTOCKED.
-    BACK_ABOVE_LOW = "RESTOCKED"
-
-
-def stock_bucket(qty: int, status: str, threshold: int) -> str:
-    """Classify a variant's stock into ``"in"``, ``"low"``, or ``"oos"``.
-
-    ``oos`` is returned only when quantity data is missing or zero; any
-    positive quantity is either ``low`` (per :func:`is_low_stock`) or
-    ``in``.  Used by the state diff to detect restock transitions.
-    """
-    if qty <= 0 and status != _LOW_STOCK_STATUS:
-        return "oos"
-    if is_low_stock(qty, status, threshold):
-        return "low"
-    return "in"
 
 
 # ---------------------------------------------------------------------------
-# Shared helpers
+# Stock helpers
 # ---------------------------------------------------------------------------
 
 
@@ -67,8 +58,25 @@ def is_low_stock(qty: int, status: str, threshold: int) -> bool:
     return status == _LOW_STOCK_STATUS
 
 
+def stock_bucket(qty: int, status: str, threshold: int) -> StockBucket | None:
+    """Classify a variant's stock as ``"in"``, ``"low"``, or ``"oos"``.
+
+    Returns ``None`` when the variant carries no stock data at all (its
+    stock lookup failed and the listing data was kept), so the state diff
+    can keep the previously recorded bucket instead of inventing an
+    out-of-stock → in-stock transition on the next successful check.
+    """
+    if is_low_stock(qty, status, threshold):
+        return STOCK_LOW
+    if qty > 0 or status in _AVAILABLE_STATUSES:
+        return STOCK_IN
+    if status:
+        return STOCK_OOS
+    return None
+
+
 # ---------------------------------------------------------------------------
-# Variant types
+# Variant types and URL helpers
 # ---------------------------------------------------------------------------
 
 
@@ -83,6 +91,7 @@ class StockVariant:
     status: str
 
 
+@lru_cache(maxsize=4096)
 def parse_variant_codes(url: str) -> tuple[str, str]:
     """Extract ``(color, size)`` display codes from a Uniqlo product URL.
 
@@ -92,25 +101,21 @@ def parse_variant_codes(url: str) -> tuple[str, str]:
     * ``colorCode``/``sizeCode`` (e.g. ``COL09``/``SMA003``, still accepted
       by the storefront and used by pre-1.7 PH/TH configs) — the alphabetic
       prefix is stripped so the result is always in short display-code form.
+
+    Cached because every check parses each variant URL several times
+    (state keys, change tags, images, action links).
     """
     params = parse_qs(urlparse(url).query)
 
     color = params.get("colorDisplayCode", [""])[0]
     if not color:
-        raw = params.get("colorCode", [""])[0]
-        color = _ALPHA_PREFIX_RE.sub("", raw)
+        color = _ALPHA_PREFIX_RE.sub("", params.get("colorCode", [""])[0])
 
     size = params.get("sizeDisplayCode", [""])[0]
     if not size:
-        raw = params.get("sizeCode", [""])[0]
-        size = _ALPHA_PREFIX_RE.sub("", raw)
+        size = _ALPHA_PREFIX_RE.sub("", params.get("sizeCode", [""])[0])
 
     return color, size
-
-
-# ---------------------------------------------------------------------------
-# Shared URL builder
-# ---------------------------------------------------------------------------
 
 
 def build_product_url(
@@ -146,18 +151,12 @@ class UniqloPrice(BaseModel):
     value: float
     currency: dict[str, str] | None = None
 
-    @field_validator("value", mode="before")
-    @classmethod
-    def _coerce_value(cls, v: Any) -> float:
-        return float(v)
-
 
 class UniqloPriceInfo(BaseModel):
     """Base and optional promotional price for a product."""
 
     base: UniqloPrice
     promo: UniqloPrice | None = None
-    is_dual_price: bool = Field(default=False, alias="isDualPrice")
 
 
 class UniqloSize(BaseModel):
@@ -167,12 +166,8 @@ class UniqloSize(BaseModel):
     display_code: str = Field(default="", alias="displayCode")
 
 
-class UniqloImageDetail(BaseModel):
-    image: str = ""
-
-
 class UniqloProduct(BaseModel, populate_by_name=True):
-    """Represents a single product from the Uniqlo API."""
+    """A product from the Uniqlo listing API."""
 
     product_id: str = Field(alias="productId")
     name: str = ""
@@ -188,57 +183,58 @@ class UniqloProduct(BaseModel, populate_by_name=True):
 
     @property
     def is_on_sale(self) -> bool:
-        return self.prices.promo is not None and self.prices.promo.value < self.prices.base.value
+        """True when a promo price below the base price is set."""
+        promo = self.prices.promo
+        return promo is not None and promo.value < self.prices.base.value
 
     @property
     def discount_percentage(self) -> float:
-        if not self.is_on_sale or self.prices.base.value == 0:
-            return 0.0
+        """Discount relative to the base price, rounded to 0.1 (``0`` when not on sale)."""
+        base = self.prices.base.value
         promo = self.prices.promo
-        if promo is None:
+        if promo is None or base <= 0 or promo.value >= base:
             return 0.0
-        return round((self.prices.base.value - promo.value) / self.prices.base.value * 100, 1)
-
-    @property
-    def main_image_url(self) -> str | None:
-        main_images: dict[str, Any] = self.images.get("main", {})
-        for _color_code, detail in main_images.items():
-            if isinstance(detail, dict) and "image" in detail:
-                return detail["image"]
-        return None
+        return round((base - promo.value) / base * 100, 1)
 
     @property
     def color_image_map(self) -> dict[str, str]:
-        """Map of colour display code to image URL."""
-        result: dict[str, str] = {}
-        for color_code, detail in self.images.get("main", {}).items():
-            if isinstance(detail, dict) and "image" in detail:
-                result[color_code] = detail["image"]
-        return result
+        """Map of colour display code to main image URL."""
+        return {
+            color_code: detail["image"]
+            for color_code, detail in self.images.get("main", {}).items()
+            if isinstance(detail, dict) and "image" in detail
+        }
 
     @property
-    def size_names(self) -> list[str]:
-        return [size.name for size in self.sizes]
+    def main_image_url(self) -> str | None:
+        """The first main image, used when no colour-specific image applies."""
+        return next(iter(self.color_image_map.values()), None)
 
     @property
     def currency_symbol(self) -> str:
-        if self.prices.base.currency:
-            return self.prices.base.currency.get("symbol", _DEFAULT_CURRENCY)
-        return _DEFAULT_CURRENCY
+        """Currency symbol of the base price (``€`` when the API omits it)."""
+        currency = self.prices.base.currency or {}
+        return currency.get("symbol", _DEFAULT_CURRENCY)
 
 
 class UniqloPagination(BaseModel):
+    """Pagination block of a listing response."""
+
     total: int = 0
     offset: int = 0
     count: int = 0
 
 
 class UniqloApiResult(BaseModel):
+    """``result`` payload of a listing response."""
+
     items: list[UniqloProduct] = Field(default_factory=list)
     pagination: UniqloPagination = Field(default_factory=UniqloPagination)
 
 
 class UniqloApiResponse(BaseModel):
+    """Envelope of a listing response (``status`` is ``"ok"`` on success)."""
+
     status: str = ""
     result: UniqloApiResult = Field(default_factory=UniqloApiResult)
 
@@ -250,12 +246,7 @@ class UniqloApiResponse(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class VariantInfo:
-    """Per-variant data extracted from the parallel lists in :class:`SaleItem`.
-
-    Provides safe, named access to what is otherwise a set of positional
-    lookups across ``available_sizes``, ``product_urls``, ``color_names``,
-    ``stock_quantities``, and ``stock_statuses``.
-    """
+    """Per-variant data extracted from the parallel lists in :class:`SaleItem`."""
 
     size: str
     url: str
@@ -265,7 +256,13 @@ class VariantInfo:
 
 
 class SaleItem(BaseModel):
-    """A product that passed all configured filters."""
+    """A product that passed all configured filters.
+
+    ``available_sizes``, ``product_urls``, ``color_names``,
+    ``stock_quantities``, ``stock_statuses`` and ``variant_changes`` are
+    parallel per-variant lists; the stock lists stay empty when stock data
+    is unavailable.  Use :meth:`variant_at` for safe positional access.
+    """
 
     product_id: str
     name: str
@@ -291,12 +288,16 @@ class SaleItem(BaseModel):
 
     def variant_at(self, index: int) -> VariantInfo:
         """Return variant data at *index* with safe defaults for sparse lists."""
+
+        def _at(values: list[Any], default: Any) -> Any:
+            return values[index] if index < len(values) else default
+
         return VariantInfo(
-            size=self.available_sizes[index] if index < len(self.available_sizes) else "",
-            url=self.product_urls[index] if index < len(self.product_urls) else "",
-            color_name=self.color_names[index] if index < len(self.color_names) else "",
-            quantity=self.stock_quantities[index] if index < len(self.stock_quantities) else 0,
-            status=self.stock_statuses[index] if index < len(self.stock_statuses) else "",
+            size=_at(self.available_sizes, ""),
+            url=_at(self.product_urls, ""),
+            color_name=_at(self.color_names, ""),
+            quantity=_at(self.stock_quantities, 0),
+            status=_at(self.stock_statuses, ""),
         )
 
 
