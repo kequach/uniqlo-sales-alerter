@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,7 +23,12 @@ from uniqlo_sales_alerter.models.products import (
     UniqloProduct,
 )
 from uniqlo_sales_alerter.services.filters import apply_filters
-from uniqlo_sales_alerter.services.state import SeenVariantStore, StateSnapshot
+from uniqlo_sales_alerter.services.state import (
+    CorruptStateError,
+    SeenVariantStore,
+    StateFileError,
+    StateSnapshot,
+)
 from uniqlo_sales_alerter.services.stock import StockVerifier
 
 if TYPE_CHECKING:
@@ -73,13 +79,30 @@ def _index_watched(
     return by_product
 
 
+@dataclass(slots=True)
+class CheckerMemory:
+    """What the running process remembers across config reloads.
+
+    A reload replaces the :class:`SaleChecker`, and the runtime hands the new
+    checker the old one's memory.  Both then share it, so a check of the old
+    generation that is still running updates what the new one sees.
+    """
+
+    #: No check has completed yet, so an ``all_then_new`` catch-up batch is due.
+    first_check_pending: bool = True
+    #: The state most recently loaded from, or written to, the state file.
+    state: StateSnapshot | None = None
+    #: ``False`` while :attr:`state` could not be written: the file is stale.
+    state_saved: bool = True
+
+
 class SaleChecker:
     """Runs sale checks: fetch, filter, verify stock, classify changes, persist.
 
-    *catch_up* controls the ``all_then_new`` catch-up batch (every matching
-    deal sent once, on the first check).  The runtime passes ``False`` when
-    it rebuilds the checker after a config reload, so the batch is sent
-    once per process rather than after every settings change.
+    *memory* carries the ``all_then_new`` catch-up flag and the in-memory
+    state across config reloads (see :class:`CheckerMemory`), so the
+    catch-up batch is sent once per process rather than after every
+    settings change.
     """
 
     def __init__(
@@ -87,7 +110,7 @@ class SaleChecker:
         config: AppConfig,
         *,
         state_file: Path | None = None,
-        catch_up: bool = True,
+        memory: CheckerMemory | None = None,
     ) -> None:
         self._config = config
         self._client = UniqloClient(config)
@@ -113,15 +136,13 @@ class SaleChecker:
             low_stock_threshold=notifications.low_stock_threshold,
             retention_days=notifications.state_retention_days,
         )
-        # Set when the state file could not be written; used instead of the
-        # (stale) file so change detection stays correct until it is fixed.
-        self._unsaved_snapshot: StateSnapshot | None = None
+        self.memory = memory if memory is not None else CheckerMemory()
         # Change classification always diffs against the persisted state, so
         # NEW / PRICE_DROP / RESTOCKED tags stay honest across restarts.
         # ``notify_on`` only decides what gets dispatched: for
         # ``all_then_new`` the first check sends every matching deal as a
         # catch-up batch.
-        self.catch_up_pending = catch_up and notifications.notify_on == "all_then_new"
+        self._catch_up_mode = notifications.notify_on == "all_then_new"
 
         self._stock_verifier = StockVerifier(self._client, config, self._watched_by_product)
 
@@ -129,6 +150,11 @@ class SaleChecker:
     def http_client(self) -> UniqloClient:
         """The underlying Uniqlo API client."""
         return self._client
+
+    @property
+    def catch_up_pending(self) -> bool:
+        """The next check sends the ``all_then_new`` catch-up batch."""
+        return self._catch_up_mode and self.memory.first_check_pending
 
     async def close(self) -> None:
         """Release underlying HTTP resources."""
@@ -158,6 +184,7 @@ class SaleChecker:
             new_deals=self._deals_to_report(matching),
         )
         self._save_state(self._state.advance(previous, matching))
+        self.memory.first_check_pending = False
         self.last_result = result
         return result
 
@@ -170,20 +197,37 @@ class SaleChecker:
         exactly as it would in steady state.
         """
         if self.catch_up_pending:
-            self.catch_up_pending = False
             return [item for item in matching if self._state.current_variant_keys(item)]
         return [item for item in matching if _has_notify_reason(item, self._notify_reasons)]
 
     def _load_state(self) -> StateSnapshot:
-        if self._unsaved_snapshot is not None:
-            return self._unsaved_snapshot
+        """The state to diff against: the file, unless memory is more reliable.
+
+        Memory wins while the last write failed (the file is stale) and
+        stands in for a file that can't be read or parsed.  Without memory
+        — the first check of the process — a corrupt file starts fresh (the
+        next save repairs it), but an unreadable one fails the check:
+        diffing against nothing would re-send every deal as new and then
+        overwrite the history.
+        """
+        memory = self.memory
+        if memory.state is not None and not memory.state_saved:
+            return memory.state
         try:
-            return self._state.load()
-        except OSError as exc:
-            logger.error("Cannot read state file %s: %s", self._state.path, exc)
-            return StateSnapshot()
+            snapshot = self._state.load()
+        except StateFileError as exc:
+            if memory.state is not None:
+                logger.error("%s — using the state from the previous check", exc)
+                return memory.state
+            if isinstance(exc, CorruptStateError):
+                logger.warning("%s — starting fresh", exc)
+                return StateSnapshot()
+            raise
+        memory.state = snapshot
+        return snapshot
 
     def _save_state(self, snapshot: StateSnapshot) -> None:
+        self.memory.state = snapshot
         try:
             self._state.save(snapshot)
         except OSError as exc:
@@ -192,9 +236,9 @@ class SaleChecker:
                 "deals may be re-sent as new after a restart",
                 self._state.path, exc,
             )
-            self._unsaved_snapshot = snapshot
+            self.memory.state_saved = False
         else:
-            self._unsaved_snapshot = None
+            self.memory.state_saved = True
 
     # ------------------------------------------------------------------
     # Pipeline steps (patched in tests to isolate the stages)

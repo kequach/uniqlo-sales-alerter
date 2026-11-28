@@ -13,12 +13,18 @@ import pytest
 from uniqlo_sales_alerter.config import AppConfig
 from uniqlo_sales_alerter.models.products import (
     ChangeReason,
+    SaleCheckResult,
     StockVariant,
     UniqloProduct,
     stock_bucket,
 )
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
-from uniqlo_sales_alerter.services.state import SeenVariantStore, StateSnapshot
+from uniqlo_sales_alerter.services.state import (
+    CorruptStateError,
+    SeenVariantStore,
+    StateFileError,
+    StateSnapshot,
+)
 from uniqlo_sales_alerter.services.stock import pick_in_stock_variant
 
 from .conftest import make_raw_product, noop_verify, noop_watched_fetch, sample_deal
@@ -1801,15 +1807,8 @@ class TestStockBucket:
 
 
 class TestStateFileFailures:
-    @pytest.mark.asyncio
-    async def test_unwritable_state_file_keeps_state_in_memory(
-        self, sale_config: AppConfig, tmp_path: Path,
-    ):
-        """If the state file can't be written, deals are not re-sent every check."""
-        sale_config.notifications.notify_on = "new_deals"
-        state_dir = tmp_path / "state-as-directory"
-        state_dir.mkdir()
-        checker = SaleChecker(sale_config, state_file=state_dir)
+    @staticmethod
+    async def _check(checker: SaleChecker) -> SaleCheckResult:
         with (
             patch.object(
                 checker._client, "fetch_sale_products",
@@ -1818,11 +1817,91 @@ class TestStateFileFailures:
             noop_verify(checker),
             noop_watched_fetch(checker),
         ):
-            first = await checker.check()
-            second = await checker.check()
+            return await checker.check()
+
+    @staticmethod
+    def _checker(config: AppConfig, state_file: Path) -> SaleChecker:
+        config.notifications.notify_on = "new_deals"
+        return SaleChecker(config, state_file=state_file)
+
+    @pytest.mark.asyncio
+    async def test_unwritable_state_file_keeps_state_in_memory(
+        self, sale_config: AppConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """If the state file can't be written, deals are not re-sent every check."""
+
+        def unwritable(self: SeenVariantStore, snapshot: StateSnapshot) -> None:
+            raise PermissionError("read-only volume")
+
+        monkeypatch.setattr(SeenVariantStore, "save", unwritable)
+        checker = self._checker(sale_config, tmp_path / "state.json")
+
+        first = await self._check(checker)
+        second = await self._check(checker)
 
         assert len(first.new_deals) == 1
         assert second.new_deals == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_state_file_falls_back_to_the_previous_check(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        """A read error mid-run must not re-send every deal as new."""
+        state_file = tmp_path / "state.json"
+        checker = self._checker(sale_config, state_file)
+        await self._check(checker)
+
+        state_file.unlink()
+        state_file.mkdir()  # reading (or writing) a directory fails
+        second = await self._check(checker)
+
+        assert second.new_deals == []
+
+    @pytest.mark.asyncio
+    async def test_corrupt_state_file_falls_back_to_the_previous_check(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        state_file = tmp_path / "state.json"
+        checker = self._checker(sale_config, state_file)
+        first = await self._check(checker)
+
+        state_file.write_text("{ truncated", encoding="utf-8")
+        second = await self._check(checker)
+
+        assert second.new_deals == []
+        repaired = json.loads(state_file.read_text(encoding="utf-8"))
+        assert repaired["variants"] == sorted(
+            checker._state.current_variant_keys(first.matching_deals[0]),
+        )
+
+    @pytest.mark.asyncio
+    async def test_unreadable_state_file_on_the_first_check_fails_it(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        """Diffing against nothing would re-send every deal and overwrite the history."""
+        state_file = tmp_path / "state.json"
+        state_file.mkdir()
+        checker = self._checker(sale_config, state_file)
+
+        with pytest.raises(StateFileError, match="Cannot read state file"):
+            await self._check(checker)
+        assert checker.last_result is None
+
+    @pytest.mark.parametrize("content", [
+        pytest.param("[1, 2]", id="not_a_mapping"),
+        pytest.param('{"stock_buckets": [1]}', id="wrong_sidecar_type"),
+        pytest.param(b"\xff\xfe\x00", id="not_utf8"),
+    ])
+    def test_invalid_state_content_is_reported_as_corrupt(
+        self, tmp_path: Path, content: str | bytes,
+    ):
+        state_file = tmp_path / "state.json"
+        if isinstance(content, bytes):
+            state_file.write_bytes(content)
+        else:
+            state_file.write_text(content, encoding="utf-8")
+        with pytest.raises(CorruptStateError):
+            SeenVariantStore(state_file).load()
 
 
 class TestEntriesWithoutProductId:

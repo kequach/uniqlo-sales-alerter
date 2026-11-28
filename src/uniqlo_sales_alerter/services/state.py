@@ -62,6 +62,14 @@ class StateSnapshot:
     last_seen: dict[str, str] = field(default_factory=dict)
 
 
+class StateFileError(Exception):
+    """The state file exists but cannot be read."""
+
+
+class CorruptStateError(StateFileError):
+    """The state file can be read but does not hold valid state."""
+
+
 def _bucket_key(product_id: str, color: str, size: str) -> str:
     """Stable variant key without the discount suffix."""
     return f"{product_id}:{color}:{size}"
@@ -158,24 +166,30 @@ class SeenVariantStore:
     # ------------------------------------------------------------------
 
     def load(self) -> StateSnapshot:
-        """Load persisted state; an empty snapshot when missing or corrupt."""
+        """Load persisted state; an empty snapshot when there is no state file yet.
+
+        Raises :class:`StateFileError` when the file exists but can't be
+        read, and its subclass :class:`CorruptStateError` when it doesn't
+        hold valid state.
+        """
         try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
+            text = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             logger.debug("No state file at %s — starting fresh", self._path)
             return StateSnapshot()
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            logger.warning("Corrupt state file %s — starting fresh", self._path)
-            return StateSnapshot()
-        if not isinstance(data, dict):
-            logger.warning("Unexpected state file layout in %s — starting fresh", self._path)
-            return StateSnapshot()
-
-        return StateSnapshot(
-            variants=set(data.get("variants", [])),
-            stock_buckets=dict(data.get("stock_buckets", {})),
-            last_seen=dict(data.get("last_seen", {})),
-        )
+        except UnicodeDecodeError as exc:
+            raise CorruptStateError(f"Corrupt state file {self._path}: {exc}") from exc
+        except OSError as exc:
+            raise StateFileError(f"Cannot read state file {self._path}: {exc}") from exc
+        try:
+            data = json.loads(text)
+            return StateSnapshot(
+                variants=set(data.get("variants", [])),
+                stock_buckets=dict(data.get("stock_buckets", {})),
+                last_seen=dict(data.get("last_seen", {})),
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise CorruptStateError(f"Corrupt state file {self._path}: {exc}") from exc
 
     def save(self, snapshot: StateSnapshot) -> None:
         """Persist *snapshot*, pruning variants not seen within the retention window.

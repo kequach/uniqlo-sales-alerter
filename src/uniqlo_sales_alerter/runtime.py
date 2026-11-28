@@ -9,8 +9,10 @@ notification dispatcher), the APScheduler instance, and two locks:
   read-modify-write operations, so two quick clicks on notification action
   links can't overwrite each other.
 
-A reload swaps in a freshly built :class:`AppState`.  The previous checker's
-HTTP session is closed only once no check is using it any more.
+A reload swaps in a freshly built :class:`AppState` whose sale checker shares
+the previous one's :class:`CheckerMemory` (catch-up flag, in-memory state).
+The previous checker's HTTP session is closed only once no check is using it
+any more.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from uniqlo_sales_alerter.config import AppConfig, load_config, save_config
 from uniqlo_sales_alerter.models.products import SaleCheckResult
 from uniqlo_sales_alerter.notifications.dispatcher import NotificationDispatcher
 from uniqlo_sales_alerter.services.enrichment import enrich_config
-from uniqlo_sales_alerter.services.sale_checker import SaleChecker
+from uniqlo_sales_alerter.services.sale_checker import CheckerMemory, SaleChecker
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +54,11 @@ class AppState:
     dispatcher: NotificationDispatcher
 
     @classmethod
-    def build(cls, config: AppConfig, *, catch_up: bool = True) -> AppState:
-        """Create the sale checker and dispatcher for *config*."""
+    def build(cls, config: AppConfig, *, memory: CheckerMemory | None = None) -> AppState:
+        """Create the sale checker (sharing *memory*, if given) and dispatcher for *config*."""
         return cls(
             config=config,
-            sale_checker=SaleChecker(config, catch_up=catch_up),
+            sale_checker=SaleChecker(config, memory=memory),
             dispatcher=NotificationDispatcher(config),
         )
 
@@ -203,10 +205,6 @@ class Runtime:
         finally:
             await self._close_retired()
         self.last_check_at = datetime.now()
-        if not state.sale_checker.catch_up_pending:
-            # A reload during this check handed the then-pending catch-up
-            # flag to the new checker, but the batch has gone out now.
-            self._state.sale_checker.catch_up_pending = False
         logger.info(
             "Sale check complete — %d matching deals (%d new)",
             len(result.matching_deals), len(result.new_deals),
@@ -253,7 +251,7 @@ class Runtime:
     async def _activate(self, config: AppConfig) -> None:
         """Swap in a generation built from *config*; the caller holds the config lock."""
         previous = self._state
-        state = AppState.build(config, catch_up=previous.sale_checker.catch_up_pending)
+        state = AppState.build(config, memory=previous.sale_checker.memory)
         await self._enrich(state)
         self._state = state
         self.schedule_checks()
