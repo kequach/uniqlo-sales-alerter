@@ -179,7 +179,7 @@ async def update_config(
         raise HTTPException(
             status_code=500, detail=f"Could not save the configuration: {exc}",
         ) from exc
-    except Exception as exc:
+    except Exception as exc:  # the settings page shows JSON errors, never a bare 500
         logger.exception("Config saved but reload failed")
         raise HTTPException(
             status_code=500, detail=f"Config saved but reload failed: {exc}",

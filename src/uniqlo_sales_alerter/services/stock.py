@@ -12,6 +12,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from uniqlo_sales_alerter.models.products import (
+    AVAILABLE_STOCK_STATUSES,
     SaleItem,
     StockVariant,
     build_product_url,
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_IN_STOCK_STATUSES = frozenset({"IN_STOCK", "LOW_STOCK"})
 _MAX_STOCK_CONCURRENCY = 10
 
 
@@ -62,9 +62,10 @@ class StockVerifier:
 
         verified: list[SaleItem] = []
         for item, result in zip(items, results):
-            if isinstance(result, Exception):
+            # BaseException: a stray CancelledError from a lookup is a result here too
+            if isinstance(result, BaseException):
                 logger.warning(
-                    "Stock check failed for %s, keeping listing data: %s",
+                    "Stock check failed for %s, keeping listing data: %r",
                     item.product_id, result,
                 )
                 verified.append(item)
@@ -149,7 +150,7 @@ def pick_in_stock_variant(
             continue
         stock = stock_map.get(l2.get("l2Id", ""), {})
         status = stock.get("statusCode", "")
-        if status not in _IN_STOCK_STATUSES:
+        if status not in AVAILABLE_STOCK_STATUSES:
             continue
         color_data = l2.get("color", {})
         candidates.append(StockVariant(

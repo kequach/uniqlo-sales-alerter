@@ -76,7 +76,7 @@ class Route:
         self._queue: list[FakeResponse] | None = None
         self.calls: list[FakeResponse] = []
 
-    def mock(self, return_value: FakeResponse) -> "Route":
+    def mock(self, return_value: FakeResponse) -> Route:
         self._fixed = return_value
         return self
 
@@ -127,7 +127,7 @@ class CurlMockRouter:
                 return await func(*args, **kwargs)
         return wrapper
 
-    def __enter__(self) -> "CurlMockRouter":
+    def __enter__(self) -> CurlMockRouter:
         self.reset()
         router = self
 

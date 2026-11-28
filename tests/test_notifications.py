@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import aiosmtplib
 import pytest
+import telegram
+from telegram.error import InvalidToken, RetryAfter, TelegramError
 
 from uniqlo_sales_alerter.config import AppConfig, EmailChannelConfig, TelegramChannelConfig
-from uniqlo_sales_alerter.models.products import is_low_stock
+from uniqlo_sales_alerter.models.products import ChangeReason, is_low_stock
 from uniqlo_sales_alerter.notifications.base import (
     DealActions,
     NotificationError,
     Notifier,
     _derive_color_image,
+    format_change_tags,
     format_rating,
     format_stock_suffix,
     resolve_color_image,
@@ -27,7 +31,7 @@ from uniqlo_sales_alerter.notifications.telegram import TelegramNotifier, _build
 
 from .conftest import sample_deal as _sample_deal
 
-_REPORT_TS = datetime(2026, 4, 8, 12, 0, tzinfo=timezone.utc)
+_REPORT_TS = datetime(2026, 4, 8, 12, 0, tzinfo=UTC)
 
 _UNKNOWN_DISCOUNT_OVERRIDES = dict(
     original_price=49.90,
@@ -238,8 +242,6 @@ class TestTelegramNotifierSend:
     @staticmethod
     def _mock_bot(monkeypatch) -> MagicMock:
         """Patch telegram.Bot and return the mock instance."""
-        import telegram
-
         mock_instance = MagicMock()
         mock_instance.send_photo = AsyncMock()
         mock_instance.send_message = AsyncMock()
@@ -291,8 +293,6 @@ class TestTelegramNotifierSend:
 
     @pytest.mark.asyncio
     async def test_flood_control_is_retried_after_the_advised_delay(self, monkeypatch):
-        from telegram.error import RetryAfter
-
         bot = self._mock_bot(monkeypatch)
         bot.send_photo.side_effect = [RetryAfter(7), None]
         sleep = AsyncMock()
@@ -305,8 +305,6 @@ class TestTelegramNotifierSend:
 
     @pytest.mark.asyncio
     async def test_invalid_token_aborts_with_one_diagnosis(self, monkeypatch):
-        from telegram.error import InvalidToken
-
         bot = self._mock_bot(monkeypatch)
         bot.send_photo.side_effect = InvalidToken("bad token")
 
@@ -320,8 +318,6 @@ class TestTelegramNotifierSend:
     async def test_send_continues_after_telegram_error(self, monkeypatch):
         """A failing deal must not prevent subsequent deals from sending."""
         bot = self._mock_bot(monkeypatch)
-        from telegram.error import TelegramError
-
         bot.send_photo.side_effect = [TelegramError("fail"), None]
 
         notifier = TelegramNotifier(self._make_config())
@@ -432,8 +428,6 @@ class TestEmailNotifier:
 
     @pytest.mark.asyncio
     async def test_send_calls_aiosmtplib(self, monkeypatch):
-        import aiosmtplib
-
         sent_kwargs: dict = {}
 
         async def fake_send(msg, **kwargs):
@@ -455,8 +449,6 @@ class TestEmailNotifier:
 
     @pytest.mark.asyncio
     async def test_send_uses_implicit_tls_for_port_465(self, monkeypatch):
-        import aiosmtplib
-
         sent_kwargs: dict = {}
 
         async def fake_send(msg, **kwargs):
@@ -480,8 +472,6 @@ class TestEmailNotifier:
     async def test_smtp_errors_become_diagnosed_notification_errors(
         self, monkeypatch, exc_factory, diagnosis,
     ):
-        import aiosmtplib
-
         exc = exc_factory(aiosmtplib)
 
         async def fail(msg, **kwargs):
@@ -498,8 +488,6 @@ class TestEmailNotifier:
     @pytest.mark.asyncio
     async def test_dispatcher_logs_smtp_failure_on_one_line(self, monkeypatch, caplog):
         """A diagnosed channel failure is logged once, without a traceback."""
-        import aiosmtplib
-
         async def fail_auth(msg, **kwargs):
             raise aiosmtplib.SMTPAuthenticationError(535, "Bad credentials")
 
@@ -1114,7 +1102,6 @@ class TestChangeTagRendering:
 
     @staticmethod
     def _deal_with_changes():
-        from uniqlo_sales_alerter.models.products import ChangeReason
         return _sample_deal(
             available_sizes=["S", "M", "L"],
             variant_changes=[
@@ -1144,13 +1131,9 @@ class TestChangeTagRendering:
         assert "RESTOCKED" not in rendered
 
     def test_every_change_reason_has_a_label(self):
-        from uniqlo_sales_alerter.models.products import ChangeReason
-        from uniqlo_sales_alerter.notifications.base import format_change_tags
         assert len(format_change_tags(list(ChangeReason))) == len(ChangeReason)
 
     def test_format_change_tags_orders_and_labels(self):
-        from uniqlo_sales_alerter.models.products import ChangeReason
-        from uniqlo_sales_alerter.notifications.base import format_change_tags
         tags = format_change_tags(
             [ChangeReason.PRICE_DROP, ChangeReason.NEW],
             previous_discount=30, new_discount=60,

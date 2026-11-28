@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
@@ -13,8 +13,9 @@ from urllib.parse import parse_qs, urlparse
 from pydantic import BaseModel, Field
 
 _DEFAULT_CURRENCY = "€"
+DEFAULT_PRICE_GROUP = "00"
 _LOW_STOCK_STATUS = "LOW_STOCK"
-_AVAILABLE_STATUSES = frozenset({"IN_STOCK", _LOW_STOCK_STATUS})
+AVAILABLE_STOCK_STATUSES = frozenset({"IN_STOCK", _LOW_STOCK_STATUS})
 _ALPHA_PREFIX_RE = re.compile(r"^[A-Z]+")
 
 StockBucket = Literal["in", "low", "oos"]
@@ -23,7 +24,7 @@ STOCK_LOW: StockBucket = "low"
 STOCK_OOS: StockBucket = "oos"
 
 
-class ChangeReason(str, Enum):
+class ChangeReason(StrEnum):
     """Why a variant is being reported in a notification."""
 
     NEW = "NEW"
@@ -68,7 +69,7 @@ def stock_bucket(qty: int, status: str, threshold: int) -> StockBucket | None:
     """
     if is_low_stock(qty, status, threshold):
         return STOCK_LOW
-    if qty > 0 or status in _AVAILABLE_STATUSES:
+    if qty > 0 or status in AVAILABLE_STOCK_STATUSES:
         return STOCK_IN
     if status:
         return STOCK_OOS
@@ -304,7 +305,7 @@ class SaleItem(BaseModel):
 class SaleCheckResult(BaseModel):
     """Result of a single sale-check run."""
 
-    checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    checked_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     total_products_scanned: int = 0
     total_on_sale: int = 0
     matching_deals: list[SaleItem] = Field(default_factory=list)

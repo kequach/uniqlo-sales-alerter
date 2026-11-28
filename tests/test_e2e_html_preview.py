@@ -15,7 +15,7 @@ import asyncio
 import html as html_mod
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -212,7 +212,7 @@ class TestHtmlReportFromLiveData:
 
     async def test_report_contains_all_deals(self, live_deals: list[SaleItem]):
         """The HTML report must include a card for every deal."""
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         assert "<!DOCTYPE html>" in report
         assert f"{len(live_deals)} deal(s)" in report
@@ -223,7 +223,7 @@ class TestHtmlReportFromLiveData:
         )
 
     async def test_every_deal_name_appears_in_report(self, live_deals: list[SaleItem]):
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         for deal in live_deals:
             safe_name = html_mod.escape(deal.name)
@@ -232,7 +232,7 @@ class TestHtmlReportFromLiveData:
             )
 
     async def test_every_product_url_appears_in_report(self, live_deals: list[SaleItem]):
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         for deal in live_deals:
             for url in deal.product_urls:
@@ -242,7 +242,7 @@ class TestHtmlReportFromLiveData:
 
     async def test_price_display_in_report(self, live_deals: list[SaleItem]):
         """Report must show the sale price for every deal."""
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         for deal in live_deals:
             price_str = f"{deal.currency_symbol}{deal.sale_price:.2f}"
@@ -252,7 +252,7 @@ class TestHtmlReportFromLiveData:
 
     async def test_discount_labels_in_report(self, live_deals: list[SaleItem]):
         """Deals with known discounts should show the percentage."""
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         for deal in live_deals:
             if deal.has_known_discount and deal.discount_percentage > 0:
@@ -263,7 +263,7 @@ class TestHtmlReportFromLiveData:
 
     async def test_sizes_in_report(self, live_deals: list[SaleItem]):
         """All available sizes should appear as size chips."""
-        report = _build_report(live_deals, datetime.now(timezone.utc))
+        report = _build_report(live_deals, datetime.now(UTC))
 
         for deal in live_deals:
             for size in deal.available_sizes:
@@ -286,7 +286,7 @@ class TestHtmlReportFromLiveData:
         and the footer should include a Settings link."""
         server_url = "http://localhost:8000"
         report = _build_report(
-            live_deals, datetime.now(timezone.utc), server_url=server_url,
+            live_deals, datetime.now(UTC), server_url=server_url,
         )
 
         assert f"{server_url}/settings" in report, "Footer should contain Settings link"

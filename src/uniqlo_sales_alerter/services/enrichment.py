@@ -10,15 +10,17 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
-from uniqlo_sales_alerter.models.products import UniqloProduct, build_product_url
+from uniqlo_sales_alerter.models.products import (
+    DEFAULT_PRICE_GROUP,
+    UniqloProduct,
+    build_product_url,
+)
 
 if TYPE_CHECKING:
     from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
     from uniqlo_sales_alerter.config import AppConfig, IgnoredProduct, WatchedVariant
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_PRICE_GROUP = "00"
 
 
 def _find_color_name(l2s: list[dict[str, Any]], color_code: str) -> str:
@@ -97,7 +99,7 @@ def _enrich_ignored(
     if product and not entry.name:
         entry.name = product.name
     if not entry.url:
-        price_group = product.price_group if product else _DEFAULT_PRICE_GROUP
+        price_group = (product.price_group if product else "") or DEFAULT_PRICE_GROUP
         entry.url = build_product_url(base, entry.id, price_group)
     return (entry.name, entry.url) != before
 

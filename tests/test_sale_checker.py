@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -588,6 +590,34 @@ class TestStockVerification:
 
         assert len(result) == 1
         assert result[0].available_sizes == ["M"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error", [RuntimeError("boom"), asyncio.CancelledError()],
+        ids=["exception", "stray_cancellation"],
+    )
+    async def test_verify_stock_keeps_item_when_lookup_raises(
+        self, sale_config: AppConfig, error: BaseException,
+    ):
+        """A raising lookup keeps the listing data and never leaks into the deals."""
+        checker = SaleChecker(sale_config)
+        item = sample_deal(
+            product_id="E001", discount_percentage=60,
+            available_sizes=["M"], product_urls=["url_m"], price_group="00",
+        )
+        with (
+            patch.object(
+                checker._client, "fetch_product_l2s",
+                new_callable=AsyncMock, side_effect=error,
+            ),
+            patch.object(
+                checker._client, "fetch_variant_stock",
+                new_callable=AsyncMock, return_value={},
+            ),
+        ):
+            result = await checker._verify_stock([item])
+
+        assert result == [item]
 
 
 class TestSaleCheckerCheck:
@@ -1567,7 +1597,6 @@ class TestChangeClassification:
             self._cfg(), self._item(discount=40), tmp_path / "s.json",
         )
         assert len(result.new_deals) == 1
-        from uniqlo_sales_alerter.models.products import ChangeReason
         assert result.new_deals[0].variant_changes == [[ChangeReason.NEW]]
 
     @pytest.mark.asyncio
@@ -1588,7 +1617,6 @@ class TestChangeClassification:
         state = tmp_path / "s.json"
         await self._run(self._cfg(), self._item(discount=20), state)
         result = await self._run(self._cfg(), self._item(discount=50), state)
-        from uniqlo_sales_alerter.models.products import ChangeReason
         assert len(result.new_deals) == 1
         deal = result.new_deals[0]
         assert ChangeReason.PRICE_DROP in deal.variant_changes[0]
@@ -1600,7 +1628,6 @@ class TestChangeClassification:
         state = tmp_path / "s.json"
         await self._run(self._cfg(), self._item(discount=50), state)
         result = await self._run(self._cfg(), self._item(discount=30), state)
-        from uniqlo_sales_alerter.models.products import ChangeReason
         assert result.new_deals == []
         # The matching item still exists and carries the tag.
         deal = result.matching_deals[0]
@@ -1609,7 +1636,6 @@ class TestChangeClassification:
     @pytest.mark.asyncio
     async def test_restocked_after_disappear(self, tmp_path: Path):
         """present -> absent (auto-OOS) -> present again -> RESTOCKED."""
-        from uniqlo_sales_alerter.models.products import ChangeReason
         state = tmp_path / "s.json"
         cfg = self._cfg(
             alert_reasons=["new", "new_variant", "restocked", "price_drop"],
@@ -1634,7 +1660,6 @@ class TestChangeClassification:
 
     @pytest.mark.asyncio
     async def test_low_to_healthy_transition_is_restocked(self, tmp_path: Path):
-        from uniqlo_sales_alerter.models.products import ChangeReason
         state = tmp_path / "s.json"
         cfg = self._cfg(
             low_stock_threshold=5,
@@ -1646,7 +1671,6 @@ class TestChangeClassification:
 
     @pytest.mark.asyncio
     async def test_disabled_restock_reason_does_not_notify(self, tmp_path: Path):
-        from uniqlo_sales_alerter.models.products import ChangeReason
         state = tmp_path / "s.json"
         cfg = self._cfg(alert_reasons=["new", "new_variant", "price_drop"])
         await self._run(cfg, self._item(discount=40), state)
@@ -1669,7 +1693,6 @@ class TestChangeClassification:
 
     @pytest.mark.asyncio
     async def test_price_rise_can_notify_when_enabled(self, tmp_path: Path):
-        from uniqlo_sales_alerter.models.products import ChangeReason
         state = tmp_path / "s.json"
         cfg = self._cfg(alert_reasons=["price_rise"])
         await self._run(cfg, self._item(discount=50), state)
@@ -1681,7 +1704,6 @@ class TestChangeClassification:
     async def test_new_variant_tagged_only_on_added_variant(
         self, tmp_path: Path,
     ):
-        from uniqlo_sales_alerter.models.products import ChangeReason
         state = tmp_path / "s.json"
         await self._run(
             self._cfg(),
@@ -1709,11 +1731,8 @@ class TestChangeClassification:
         self, tmp_path: Path,
     ):
         """A 31-day-old observed variant is kept; an oos one is dropped."""
-        from datetime import datetime, timedelta, timezone
         state = tmp_path / "s.json"
-        old_ts = (
-            datetime.now(timezone.utc) - timedelta(days=31)
-        ).isoformat()
+        old_ts = (datetime.now(UTC) - timedelta(days=31)).isoformat()
         state.write_text(
             json.dumps({
                 "variants": ["E001:09:004:40", "E999:01:001:30"],

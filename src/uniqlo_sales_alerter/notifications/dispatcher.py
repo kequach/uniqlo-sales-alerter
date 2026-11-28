@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from uniqlo_sales_alerter.models.products import SaleItem
 from uniqlo_sales_alerter.notifications.base import NotificationError, Notifier
@@ -17,6 +17,14 @@ if TYPE_CHECKING:
     from uniqlo_sales_alerter.config import AppConfig, EmailChannelConfig
 
 logger = logging.getLogger(__name__)
+
+
+class _ChannelOptions(TypedDict):
+    """Rendering options shared by every notification channel."""
+
+    server_url: str
+    low_stock_threshold: int
+    ignored_keywords: list[str]
 
 
 def _email_config_problems(cfg: EmailChannelConfig) -> list[str]:
@@ -43,7 +51,7 @@ class NotificationDispatcher:
     def _build_notifiers(config: AppConfig) -> list[Notifier]:
         notify_cfg = config.notifications
         channels = notify_cfg.channels
-        shared = {
+        shared: _ChannelOptions = {
             "server_url": config.full_server_url,
             "low_stock_threshold": notify_cfg.low_stock_threshold,
             "ignored_keywords": config.filters.ignored_keywords,

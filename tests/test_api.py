@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from uniqlo_sales_alerter import __version__
 from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
 from uniqlo_sales_alerter.config import AppConfig, load_config, save_config
+from uniqlo_sales_alerter.main import app
 from uniqlo_sales_alerter.models.products import SaleCheckResult, SaleItem, UniqloProduct
 from uniqlo_sales_alerter.notifications.dispatcher import NotificationDispatcher
 from uniqlo_sales_alerter.runtime import AppState, Runtime
@@ -32,7 +33,7 @@ ClientFactory = Callable[..., TestClient]
 def _make_result(deals: list[SaleItem] | None = None) -> SaleCheckResult:
     deals = deals or [_sample_deal()]
     return SaleCheckResult(
-        checked_at=datetime(2026, 4, 8, 12, 0, tzinfo=timezone.utc),
+        checked_at=datetime(2026, 4, 8, 12, 0, tzinfo=UTC),
         total_products_scanned=1000,
         total_on_sale=50,
         matching_deals=deals,
@@ -50,8 +51,6 @@ def make_client(
     lookups used for name resolution and reload enrichment are stubbed, so
     tests exercise the real save → reload → serve path without the network.
     """
-    from uniqlo_sales_alerter.main import app
-
     monkeypatch.setattr(UniqloClient, "fetch_products_by_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(UniqloClient, "fetch_product_l2s", AsyncMock(return_value=[]))
 
@@ -86,8 +85,6 @@ def _saved_config(paths: IsolatedPaths) -> AppConfig:
 
 
 def _set_last_result(deals: list[SaleItem]) -> None:
-    from uniqlo_sales_alerter.main import app
-
     app.state.runtime.state.sale_checker.last_result = _make_result(deals)
 
 
@@ -161,8 +158,6 @@ class TestVerifyProduct:
 
 class TestTriggerCheck:
     def test_trigger_check(self, client: TestClient):
-        from uniqlo_sales_alerter.main import app
-
         result = _make_result()
         with patch.object(
             app.state.runtime.state.sale_checker,

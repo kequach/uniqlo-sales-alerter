@@ -24,7 +24,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from uniqlo_sales_alerter.models.products import (
@@ -95,7 +95,7 @@ def _is_older_than(timestamp: str, cutoff: datetime) -> bool:
     except ValueError:
         return False
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     return moment < cutoff
 
 
@@ -113,6 +113,7 @@ class _SeenIndex:
 
     @classmethod
     def build(cls, seen: Iterable[str]) -> _SeenIndex:
+        """Index *seen* variant keys in a single pass."""
         product_ids: set[str] = set()
         discounts: defaultdict[str, list[float]] = defaultdict(list)
         for key in seen:
@@ -187,7 +188,7 @@ class SeenVariantStore:
         pruned = self._prune(snapshot)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
             "variants": sorted(pruned.variants),
             "stock_buckets": dict(sorted(pruned.stock_buckets.items())),
             "last_seen": dict(sorted(pruned.last_seen.items())),
@@ -201,7 +202,7 @@ class SeenVariantStore:
     def _prune(self, snapshot: StateSnapshot) -> StateSnapshot:
         if self._retention_days <= 0:
             return snapshot
-        cutoff = datetime.now(timezone.utc) - timedelta(days=self._retention_days)
+        cutoff = datetime.now(UTC) - timedelta(days=self._retention_days)
         expired = {
             key for key, timestamp in snapshot.last_seen.items()
             if snapshot.stock_buckets.get(key, STOCK_OOS) == STOCK_OOS
@@ -355,7 +356,7 @@ class SeenVariantStore:
         tracked variants that were not observed are marked ``oos`` once,
         which lets a later reappearance count as RESTOCKED.
         """
-        now_iso = (now or datetime.now(timezone.utc)).isoformat()
+        now_iso = (now or datetime.now(UTC)).isoformat()
         variants = set(previous.variants)
         buckets = dict(previous.stock_buckets)
         last_seen = dict(previous.last_seen)

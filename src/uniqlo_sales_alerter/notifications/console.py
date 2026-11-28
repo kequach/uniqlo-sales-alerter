@@ -111,6 +111,7 @@ class ConsoleNotifier:
         return self._enabled
 
     async def send(self, deals: list[SaleItem]) -> None:
+        """Print a banner, one block per deal, and the footer links to stdout."""
         if not deals:
             print("\n  No deals to display.\n")
             return

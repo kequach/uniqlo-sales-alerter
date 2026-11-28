@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import webbrowser
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -218,11 +218,12 @@ class HtmlReportNotifier:
         return self._enabled
 
     async def send(self, deals: list[SaleItem]) -> None:
+        """Write the report for *deals* and open it in the default browser."""
         if not deals:
             print("\n  No deals to display.\n")
             return
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         report = _build_report(
             deals,
             now,

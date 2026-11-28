@@ -26,13 +26,12 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_va
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
-from uniqlo_sales_alerter.models.products import parse_variant_codes
+from uniqlo_sales_alerter.models.products import DEFAULT_PRICE_GROUP, parse_variant_codes
 
 logger = logging.getLogger(__name__)
 
 CONFIG_FILE_ENV = "CONFIG_FILE"
 _DEFAULT_CONFIG_NAME = "config.yaml"
-_DEFAULT_PRICE_GROUP = "00"
 _TIME_FORMAT = "%H:%M"
 _ENV_VAR_RE = re.compile(r"\$\{([^}]+)\}")
 _TRUTHY = frozenset({"1", "true", "yes"})
@@ -216,7 +215,7 @@ def parse_uniqlo_url(url: str) -> dict[str, str]:
     color, size = parse_variant_codes(url)
     return {
         "id": product_id,
-        "price_group": price_group or _DEFAULT_PRICE_GROUP,
+        "price_group": price_group or DEFAULT_PRICE_GROUP,
         "color": color,
         "size": size,
     }
@@ -263,7 +262,7 @@ class WatchedVariant(BaseModel):
 
     url: str = ""
     id: str = ""
-    price_group: str = _DEFAULT_PRICE_GROUP
+    price_group: str = DEFAULT_PRICE_GROUP
     name: str = ""
     color: str = ""
     color_name: str = ""
@@ -732,7 +731,7 @@ def load_config(
         raw = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"{config_file} must contain a YAML mapping at the top level")
-        resolved = _resolve_env_vars(raw)  # type: ignore[assignment]
+        resolved = {key: _resolve_env_vars(val) for key, val in raw.items()}
     else:
         logger.info("No config file at %s — building config from env vars", config_file)
 

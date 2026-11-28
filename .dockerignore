@@ -20,5 +20,12 @@ docker-compose.yml
 .cursorignore
 .cursorindexingignore
 .cursor/
+.agents/
+.codex/
+jenkins/
+config.yaml
+update.sh
+AGENTS.md
+CHANGELOG.md
 LICENSE
 README.md

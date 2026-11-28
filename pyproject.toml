@@ -1,6 +1,6 @@
 [project]
 name = "uniqlo-sales-alerter"
-version = "1.6.0"
+version = "1.7.0"
 description = "Monitors Uniqlo sales and sends notifications when items match your criteria"
 readme = "README.md"
 license = "MIT"
@@ -8,7 +8,6 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.34",
-    "httpx>=0.28",
     "curl_cffi>=0.7",
     "pydantic>=2.10",
     "pyyaml>=6.0",
@@ -20,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "httpx>=0.28",  # FastAPI's TestClient
     "pytest>=8",
     "pytest-asyncio>=0.25",
     "ruff>=0.9",
@@ -48,4 +48,15 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W"]
+select = ["E", "F", "I", "W", "B", "UP", "SIM", "RUF"]
+ignore = [
+    "B905",    # zip() over SaleItem's per-variant lists, which are sparse by design
+    "RUF001",  # typographic characters (–, ×, …) in strings are intentional
+    "RUF002",  # ... and in docstrings
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["RUF012"]  # constant test-data class attributes
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Body", "fastapi.Depends", "fastapi.Query"]

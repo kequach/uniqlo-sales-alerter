@@ -51,9 +51,13 @@ class Notifier(Protocol):
     automatically considered a ``Notifier`` — no inheritance required.
     """
 
-    def is_enabled(self) -> bool: ...
+    def is_enabled(self) -> bool:
+        """True when the channel is switched on and fully configured."""
+        ...
 
-    async def send(self, deals: list[SaleItem]) -> None: ...
+    async def send(self, deals: list[SaleItem]) -> None:
+        """Deliver *deals*; raise :class:`NotificationError` for diagnosed failures."""
+        ...
 
 
 # ---------------------------------------------------------------------------

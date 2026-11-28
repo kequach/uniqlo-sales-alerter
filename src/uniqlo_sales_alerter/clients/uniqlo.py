@@ -43,7 +43,7 @@ def _backoff_seconds(attempt: int, *, jitter: bool = True) -> float:
     """Exponential backoff: 2, 4, 8 … seconds, with optional random jitter."""
     base = float(2**attempt)
     if jitter:
-        base *= 0.5 + random.random()  # noqa: S311
+        base *= 0.5 + random.random()
     return min(base, _MAX_RATE_LIMIT_WAIT)
 
 
