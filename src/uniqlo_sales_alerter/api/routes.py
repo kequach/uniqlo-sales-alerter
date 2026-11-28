@@ -20,6 +20,7 @@ from uniqlo_sales_alerter.config import (
 )
 from uniqlo_sales_alerter.models.products import SaleCheckResult, SaleItem
 from uniqlo_sales_alerter.runtime import ConfigMutation, Runtime
+from uniqlo_sales_alerter.services.state import StateFileError
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,10 @@ async def get_sales(
 @router.post("/sales/check", response_model=SaleCheckResult)
 async def trigger_check(runtime: Runtime = Depends(get_runtime)) -> SaleCheckResult:
     """Run a sale check now (dispatching notifications) and return its result."""
-    return await runtime.run_check()
+    try:
+        return await runtime.run_check()
+    except StateFileError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/products/{product_id}", response_model=SaleItem)

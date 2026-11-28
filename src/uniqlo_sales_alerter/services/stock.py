@@ -18,6 +18,7 @@ from uniqlo_sales_alerter.models.products import (
     StockVariant,
     build_product_url,
     is_low_stock,
+    parse_variant_codes,
 )
 
 if TYPE_CHECKING:
@@ -81,7 +82,9 @@ class StockVerifier:
                     "Stock check failed for %s, keeping listing data: %r",
                     item.product_id, result,
                 )
-                verified.append(item)
+                verified.append(
+                    self._unverified(item, linked_colors.get(item.product_id.upper(), {})),
+                )
             elif result is not None:
                 verified.append(result)
             else:
@@ -100,7 +103,7 @@ class StockVerifier:
             self._client.fetch_variant_stock(item.product_id, item.price_group),
         )
         if not l2s or not stock_map:
-            return item
+            return self._unverified(item, linked)
 
         watched_colors, linked_colors = self._color_preferences(item, l2s, linked)
         picked = [
@@ -130,6 +133,33 @@ class StockVerifier:
             "stock_quantities": [variant.quantity for _, variant in picked],
             "stock_statuses": [variant.status for _, variant in picked],
         })
+
+    def _unverified(self, item: SaleItem, linked: Mapping[str, str]) -> SaleItem:
+        """*item* with its listing data, each size pointing at the colour linked before.
+
+        Without stock data, the listing's representative colour would look
+        like a new variant (a NEW VARIANT alert) and push the colour linked
+        before out of the state as sold out (a RESTOCKED tag later).  That
+        colour was in stock at the last check, so it stays linked; its
+        name isn't known without the variant data.
+        """
+        if not linked:
+            return item
+        urls = list(item.product_urls)
+        names = list(item.color_names)
+        for idx, url in enumerate(urls):
+            color, size = parse_variant_codes(url)
+            linked_color = linked.get(size)
+            if linked_color and linked_color != color:
+                urls[idx] = build_product_url(
+                    self._config.product_page_base, item.product_id, item.price_group,
+                    linked_color, size,
+                )
+                if idx < len(names):
+                    names[idx] = ""
+        if urls == item.product_urls:
+            return item
+        return item.model_copy(update={"product_urls": urls, "color_names": names})
 
     def _color_preferences(
         self, item: SaleItem, l2s: list[dict[str, Any]], linked: Mapping[str, str],

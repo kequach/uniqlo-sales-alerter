@@ -62,14 +62,14 @@ def _substitute_env_vars(text: str, *, warn: bool = True) -> str:
     return _ENV_VAR_RE.sub(_replace, text)
 
 
-def _resolve_env_vars(value: object) -> object:
+def _resolve_env_vars(value: object, *, warn: bool = True) -> object:
     """Recursively resolve ``${VAR}`` placeholders in a loaded YAML structure."""
     if isinstance(value, str):
-        return _substitute_env_vars(value)
+        return _substitute_env_vars(value, warn=warn)
     if isinstance(value, dict):
-        return {key: _resolve_env_vars(val) for key, val in value.items()}
+        return {key: _resolve_env_vars(val, warn=warn) for key, val in value.items()}
     if isinstance(value, list):
-        return [_resolve_env_vars(item) for item in value]
+        return [_resolve_env_vars(item, warn=warn) for item in value]
     return value
 
 
@@ -606,11 +606,19 @@ class AppConfig(BaseModel):
 
 _SEQ_ITEM_TAIL = 0
 _MAP_VALUE_TAIL = 2
+_KEY_LINES_BELOW = 3
 
 #: Keys that older versions used.  Their values are migrated when the config
 #: is loaded, so the keys are dropped from the file on save; otherwise the old
 #: value would be migrated again on every load, undoing later edits.
 _LEGACY_KEYS: tuple[tuple[str, ...], ...] = (("filters", "watched_urls"),)
+
+
+class ConfigWriteError(OSError):
+    """The configuration was not saved because the rendered YAML wouldn't read back.
+
+    An :class:`OSError` so that callers treat it like any other failed write.
+    """
 
 
 def _tail_slot(container: CommentedMap | CommentedSeq) -> int:
@@ -679,7 +687,9 @@ def _replace_list(target: CommentedMap, key: Any, values: list[Any]) -> None:
     if key in target:
         old = target[key]
         tail = _take_tail_comment(target, key)
-        if isinstance(old, CommentedSeq):
+        if not new_seq:
+            _move_key_lines_below_eol(target, key)
+        elif isinstance(old, CommentedSeq):
             if old.ca.comment:
                 new_seq.ca.comment = old.ca.comment
             for index, entry in old.ca.items.items():
@@ -688,6 +698,29 @@ def _replace_list(target: CommentedMap, key: Any, values: list[Any]) -> None:
     target[key] = new_seq
     if tail is not None:
         _put_tail_comment(target, key, tail)
+
+
+def _move_key_lines_below_eol(target: CommentedMap, key: Any) -> None:
+    """Make the comments of ``target[key]``'s key line valid for a ``[]`` value.
+
+    Above a block list, the comment lines between the key and its first item
+    sit in their own slot of the key's entry; with a flow value such as
+    ``[]`` that slot makes ruamel.yaml emit invalid YAML, so the lines move
+    below the key line's end-of-line comment.
+    """
+    entry = target.ca.items.get(key)
+    if not entry or len(entry) <= _KEY_LINES_BELOW or entry[_KEY_LINES_BELOW] is None:
+        return
+    lines, entry[_KEY_LINES_BELOW] = entry[_KEY_LINES_BELOW], None
+    if not lines:
+        return
+    text = "".join(" " * line.column + line.value for line in lines)
+    if entry[_MAP_VALUE_TAIL] is None:
+        token = copy.copy(lines[0])
+        token.value = "\n" + text
+        entry[_MAP_VALUE_TAIL] = token
+    else:
+        entry[_MAP_VALUE_TAIL].value += text
 
 
 def _legacy_entries(document: CommentedMap) -> list[tuple[CommentedMap, str]]:
@@ -703,21 +736,34 @@ def _legacy_entries(document: CommentedMap) -> list[tuple[CommentedMap, str]]:
 
 
 def _drop_legacy_keys(document: CommentedMap, yaml_writer: YAML) -> CommentedMap:
-    """Return *document* without its :data:`_LEGACY_KEYS`, keeping every comment.
+    """Return *document* without its :data:`_LEGACY_KEYS`, keeping the comments below them.
 
-    Each legacy value is emptied first, which moves the comment lines below
-    it after ``key: []``.  Re-parsing then attaches them to the following
-    key, so deleting the legacy key no longer takes them along.
+    A legacy key's own comments go with it.  The lines below its value are
+    attached to an empty ``key: []`` and the document is re-parsed, which
+    hands them to the following key; only then is the legacy key deleted.
+    A first key with nothing after it to carry those lines stays, empty.
     """
     legacy = _legacy_entries(document)
     if not legacy:
         return document
     for mapping, key in legacy:
-        _replace_list(mapping, key, [])
+        tail = _take_tail_comment(mapping, key)
+        mapping.ca.items.pop(key, None)
+        mapping[key] = CommentedSeq()
+        if tail is not None:
+            mapping.ca.items[key] = [None, None, tail, None]
     buffer = io.StringIO()
     yaml_writer.dump(document, buffer)
     document = yaml_writer.load(buffer.getvalue())
     for mapping, key in _legacy_entries(document):
+        keys = list(mapping)
+        index = keys.index(key)
+        tail = _take_tail_comment(mapping, key)
+        if tail is not None:
+            if index == 0:
+                _put_tail_comment(mapping, key, tail)
+                continue
+            _put_tail_comment(mapping, keys[index - 1], tail)
         del mapping[key]
         mapping.ca.items.pop(key, None)
     return document
@@ -767,13 +813,8 @@ def _keep_tail_below_appended_keys(target: CommentedMap, previous_last_key: Any)
         _put_tail_comment(target, last_key, tail)
 
 
-def _write_yaml(data: dict[str, Any], path: Path) -> None:
-    """Write *data* to *path*, merging into the existing YAML to keep its comments.
-
-    The document is rendered in memory first so a serialisation error can
-    never leave a truncated file behind.  (It is not written via a temp file
-    plus rename: that fails on single-file Docker bind mounts.)
-    """
+def _render_yaml(data: dict[str, Any], path: Path) -> str:
+    """Render *data* merged into the existing YAML at *path*, keeping its comments."""
     yaml_writer = YAML()
     yaml_writer.preserve_quotes = True
 
@@ -787,13 +828,42 @@ def _write_yaml(data: dict[str, Any], path: Path) -> None:
 
     buffer = io.StringIO()
     yaml_writer.dump(to_write, buffer)
-    path.write_text(buffer.getvalue(), encoding="utf-8")
-    logger.debug("Configuration written to %s", path)
+    return buffer.getvalue()
+
+
+def _read_yaml_config(text: str, source: Path, *, warn: bool = True) -> dict[str, Any]:
+    """Parse config YAML *text* and resolve its ``${VAR}`` placeholders."""
+    raw = yaml.safe_load(text) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{source} must contain a YAML mapping at the top level")
+    return {key: _resolve_env_vars(val, warn=warn) for key, val in raw.items()}
 
 
 def save_config(config: AppConfig, path: Path | str | None = None) -> None:
-    """Persist *config* to YAML (:func:`config_path` by default)."""
-    _write_yaml(config.model_dump(), Path(path) if path else config_path())
+    """Persist *config* to YAML (:func:`config_path` by default).
+
+    The existing file is updated in place so its comments, key order and
+    ``${VAR}`` placeholders survive.  The result is rendered in memory and
+    only written once it reads back as *config*, so a broken or different
+    ``config.yaml`` is never left behind.  (It is not written via a temp
+    file plus rename: that fails on single-file Docker bind mounts.)
+
+    Raises :class:`OSError` when the file can't be written — including
+    :class:`ConfigWriteError` when the rendered YAML doesn't read back.
+    """
+    config_file = Path(path) if path else config_path()
+    data = config.model_dump()
+    rendered = _render_yaml(data, config_file)
+    try:
+        reads_back = AppConfig.model_validate(
+            _read_yaml_config(rendered, config_file, warn=False),
+        ).model_dump() == data
+    except (yaml.YAMLError, ValueError) as exc:
+        raise ConfigWriteError(f"{config_file} was not saved: invalid YAML ({exc})") from exc
+    if not reads_back:
+        raise ConfigWriteError(f"{config_file} was not saved: it would not read back unchanged")
+    config_file.write_text(rendered, encoding="utf-8")
+    logger.debug("Configuration written to %s", config_file)
 
 
 def load_config(
@@ -817,10 +887,7 @@ def load_config(
 
     resolved: dict[str, Any] = {}
     if config_file.exists():
-        raw = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
-        if not isinstance(raw, dict):
-            raise ValueError(f"{config_file} must contain a YAML mapping at the top level")
-        resolved = {key: _resolve_env_vars(val) for key, val in raw.items()}
+        resolved = _read_yaml_config(config_file.read_text(encoding="utf-8"), config_file)
     else:
         logger.info("No config file at %s — building config from env vars", config_file)
 

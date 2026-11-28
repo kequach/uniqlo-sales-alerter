@@ -5,7 +5,7 @@ from __future__ import annotations
 import textwrap
 from datetime import time
 from pathlib import Path
-from typing import get_args
+from typing import Any, ClassVar, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -14,6 +14,7 @@ from uniqlo_sales_alerter.config import (
     _COUNTRY_CAPABILITIES,
     SUPPORTED_COUNTRIES,
     AppConfig,
+    ConfigWriteError,
     ListingSource,
     QuietHoursConfig,
     SizeFilters,
@@ -537,6 +538,13 @@ class TestSaveConfig:
         save_config(AppConfig.model_validate({"filters": {"watched_urls": [_WATCH_URL]}}), path)
         assert "watched_urls" not in path.read_text(encoding="utf-8")
 
+    _LEGACY_SHAPES: ClassVar[dict[str, str]] = {
+        "block": f"  watched_urls:\n  - {_WATCH_URL}\n",
+        "eol_comment": f"  watched_urls:  # legacy\n  - {_WATCH_URL}\n",
+        "comment_under_key": f"  watched_urls:\n  # legacy list\n  - {_WATCH_URL}\n",
+    }
+
+    @pytest.mark.parametrize("shape", list(_LEGACY_SHAPES))
     @pytest.mark.parametrize("before,after", [
         pytest.param("", "\n  # Keywords comment\n  ignored_keywords: []\n", id="first_key"),
         pytest.param(
@@ -546,12 +554,12 @@ class TestSaveConfig:
         pytest.param("  gender:\n  - men\n", "", id="last_key"),
     ])
     def test_legacy_watched_urls_key_is_migrated_once(
-        self, tmp_path: Path, before: str, after: str,
+        self, tmp_path: Path, before: str, after: str, shape: str,
     ):
         """The legacy key leaves the file on the first save, so an unwatch sticks."""
         path = tmp_path / "config.yaml"
         text = (
-            f"filters:\n{before}  watched_urls:\n  - {_WATCH_URL}\n{after}"
+            f"filters:\n{before}{self._LEGACY_SHAPES[shape]}{after}"
             "\n# Server comment\nserver_url: ''\n"
         )
         path.write_text(text, encoding="utf-8")
@@ -567,6 +575,21 @@ class TestSaveConfig:
         cfg.filters.watched_variants = []  # Unwatch
         save_config(cfg, path)
         assert load_config(path, apply_env_overrides=False).filters.watched_variants == []
+
+    def test_empty_legacy_key_keeps_the_comments_below_its_end_of_line_comment(
+        self, tmp_path: Path,
+    ):
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            "filters:\n  gender:\n  - men\n  watched_urls: []  # deprecated\n"
+            "\n# -- Server --\n# Enables the action buttons.\nserver_url: ''\n",
+            encoding="utf-8",
+        )
+        save_config(load_config(path, apply_env_overrides=False), path)
+
+        saved = path.read_text(encoding="utf-8")
+        assert "watched_urls" not in saved
+        assert "# -- Server --\n# Enables the action buttons.\nserver_url:" in saved
 
     def test_env_watched_urls_are_not_duplicated_on_restart(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -614,6 +637,63 @@ class TestSaveConfig:
         assert "# Ignored comment\n  ignored_products:" in text
         assert "# Server comment\nserver_url:" in text
 
+    @pytest.mark.parametrize("key_line", [
+        pytest.param("  {key}:  # my list\n", id="eol_comment"),
+        pytest.param("  {key}:\n  # my list\n", id="comment_under_key"),
+    ])
+    @pytest.mark.parametrize("key,item,refill", [
+        pytest.param(
+            "watched_variants", "  - id: E100000-000\n    color: '09'\n    size: '003'\n",
+            [WatchedVariant(id="E200000-000", color="01", size="004")],
+            id="mappings",
+        ),
+        pytest.param("ignored_keywords", "  - oxford\n", ["socks"], id="scalars"),
+    ])
+    def test_emptying_a_list_with_comments_on_its_key_line_writes_valid_yaml(
+        self, tmp_path: Path, key_line: str, key: str, item: str, refill: list[Any],
+    ):
+        """Unwatching the last variant must never leave an unreadable config.yaml behind."""
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            "filters:\n" + key_line.format(key=key) + item
+            + "\n# Server comment\nserver_url: 'http://localhost'\nport: 8000\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(path, apply_env_overrides=False)
+        setattr(cfg.filters, key, [])
+        save_config(cfg, path)
+
+        emptied = load_config(path, apply_env_overrides=False)
+        assert getattr(emptied.filters, key) == []
+        assert (emptied.server_url, emptied.port) == ("http://localhost", 8000)
+        text = path.read_text(encoding="utf-8")
+        assert "# my list" in text
+        assert "# Server comment\nserver_url:" in text
+
+        setattr(emptied.filters, key, refill)
+        save_config(emptied, path)
+        assert getattr(load_config(path, apply_env_overrides=False).filters, key) == refill
+
+    @pytest.mark.parametrize("rendered", [
+        pytest.param("filters: [\n", id="invalid_yaml"),
+        pytest.param("uniqlo:\n  country: fr/fr\n", id="different_config"),
+    ])
+    def test_save_refuses_a_render_that_would_not_read_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rendered: str,
+    ):
+        """A merge bug must fail the save, never corrupt or silently change the file."""
+        path = tmp_path / "config.yaml"
+        save_config(AppConfig(), path)
+        before = path.read_text(encoding="utf-8")
+        monkeypatch.setattr(
+            "uniqlo_sales_alerter.config._render_yaml", lambda data, config_file: rendered,
+        )
+
+        with pytest.raises(ConfigWriteError):
+            save_config(AppConfig(), path)
+        assert path.read_text(encoding="utf-8") == before
+        assert issubclass(ConfigWriteError, OSError), "callers handle it like a failed write"
+
     def test_keys_added_on_save_stay_above_the_next_sections_comments(self, tmp_path: Path):
         """A minimal config gains the missing keys without misplacing any comment."""
         path = tmp_path / "config.yaml"
@@ -648,6 +728,7 @@ class TestSaveConfig:
         cfg.notifications.alert_reasons = []
         save_config(cfg, path)
         assert _comment_lines(path.read_text(encoding="utf-8")) == _comment_lines(original)
+        assert load_config(path, apply_env_overrides=False).filters.watched_variants == []
 
     def test_env_placeholders_survive_a_save(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

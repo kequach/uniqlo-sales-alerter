@@ -85,6 +85,7 @@ class _CountryData:
     raw_products: list
     matching_deals: list[SaleItem]
     pre_verify_count: int
+    failed_listing_pages: int
 
 
 _country_cache: dict[str, _CountryData] = {}
@@ -114,6 +115,7 @@ async def _get_country_data(country: str) -> _CountryData:
     checker = SaleChecker(config, state_file=state)
     try:
         raw = await checker._client.fetch_sale_products()
+        failed_listing_pages = checker._client.failed_listing_pages
         sale_pids = {p.product_id.upper() for p in raw}
         pre_verify_count = len(checker._apply_filters(raw, sale_pids))
 
@@ -128,6 +130,7 @@ async def _get_country_data(country: str) -> _CountryData:
             raw_products=raw,
             matching_deals=result.matching_deals,
             pre_verify_count=pre_verify_count,
+            failed_listing_pages=failed_listing_pages,
         )
         _country_cache[country] = data
         return data
@@ -426,6 +429,12 @@ class TestCountrySweep:
             *(_get_country_data(c) for c in _REPRESENTATIVE_STYLES),
             return_exceptions=True,
         )
+
+    @pytest.mark.parametrize("country", _REPRESENTATIVE_COUNTRIES)
+    async def test_every_listing_page_loads(self, country: str):
+        """A page failing every time would quietly disable sold-out tracking."""
+        data = await _get_country_data(country)
+        assert data.failed_listing_pages == 0, f"{country}: listing pages failed, see the log"
 
     @pytest.mark.parametrize("country", _REPRESENTATIVE_COUNTRIES)
     async def test_url_format_and_resolvability(self, country: str):

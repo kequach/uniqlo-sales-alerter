@@ -50,7 +50,7 @@ All notable changes to the [Uniqlo Sales Alerter](https://github.com/kequach/uni
 - **Settings page and report CSS moved to package data** (`static/settings.html`, `static/report.css`) instead of Python strings.
 - **Removed the retired v3 code paths** — v3 normalisation, L2-only stock enrichment, `colorCode` URL building and the `stock_api`/`url_style` capabilities.
 - **Stricter linting** — ruff now also enforces the bugbear, pyupgrade, simplify and Ruff-specific rule sets; the Docker build context excludes agent/CI files and local config.
-- **Tests**: config persistence and comment preservation, browser actions with real persistence, runtime coordination, the CLI, enrichment, the settings page (including its JavaScript, run in Node.js) are now covered, and an e2e probe checks every storefront's listing and stock APIs (it would have caught the PH/TH retirement).
+- **Tests**: config persistence and comment preservation, browser actions with real persistence, runtime coordination, the CLI, enrichment and the settings page (including its JavaScript, run in Node.js) are now covered, and an e2e probe checks every storefront's listing and stock APIs (it would have caught the PH/TH retirement).
 
 ---
 

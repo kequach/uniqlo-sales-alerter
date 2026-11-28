@@ -636,9 +636,10 @@ class TestStockVerification:
 class TestLinkedColour:
     """A size keeps linking the same colour while it stays in stock."""
 
+    # Size code 001 matches the size of the listed product (see make_raw_product).
     _L2S = (
-        _make_l2("M", "004", "RED", "15", "A1"),
-        _make_l2("M", "004", "BLUE", "64", "A2"),
+        _make_l2("M", "001", "RED", "15", "A1"),
+        _make_l2("M", "001", "BLUE", "64", "A2"),
     )
 
     @staticmethod
@@ -648,7 +649,9 @@ class TestLinkedColour:
             for l2_id, qty in (("A1", red), ("A2", blue))
         }
 
-    async def _check(self, checker: SaleChecker, *, red: int, blue: int) -> SaleItem:
+    async def _check(
+        self, checker: SaleChecker, *, red: int = 0, blue: int = 0, lookup_fails: bool = False,
+    ) -> SaleItem:
         with (
             patch.object(
                 checker._client, "fetch_sale_products",
@@ -656,7 +659,7 @@ class TestLinkedColour:
             ),
             patch.object(
                 checker._client, "fetch_product_l2s",
-                new_callable=AsyncMock, return_value=list(self._L2S),
+                new_callable=AsyncMock, return_value=[] if lookup_fails else list(self._L2S),
             ),
             patch.object(
                 checker._client, "fetch_variant_stock",
@@ -694,6 +697,21 @@ class TestLinkedColour:
 
         assert second.color_names == ["BLUE"]
         assert ChangeReason.NEW_VARIANT in second.variant_changes[0]
+
+    @pytest.mark.asyncio
+    async def test_failed_stock_lookup_keeps_the_linked_colour(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        """The listing's colour (00) must not look new, nor push RED out as sold out."""
+        checker = SaleChecker(sale_config, state_file=tmp_path / "state.json")
+        await self._check(checker, red=10, blue=9)
+        unverified = await self._check(checker, lookup_fails=True)
+        recovered = await self._check(checker, red=8, blue=9)
+
+        assert "colorDisplayCode=15" in unverified.product_urls[0]
+        assert unverified.variant_changes == [[]]
+        assert recovered.color_names == ["RED"]
+        assert recovered.variant_changes == [[]]
 
     def test_linked_colours_come_from_the_variants_recorded_in_stock(self):
         snapshot = StateSnapshot(

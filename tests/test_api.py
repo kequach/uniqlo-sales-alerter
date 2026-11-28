@@ -167,6 +167,20 @@ class TestTriggerCheck:
         assert resp.status_code == 200
         assert resp.json()["total_products_scanned"] == 1000
 
+    def test_unreadable_state_file_is_reported_as_503(
+        self,
+        make_client: ClientFactory,
+        isolated_paths: IsolatedPaths,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(UniqloClient, "fetch_sale_products", AsyncMock(return_value=[]))
+        isolated_paths.state_file.mkdir()  # exists, but can't be read as a file
+
+        resp = make_client().post("/api/v1/sales/check")
+
+        assert resp.status_code == 503
+        assert "Cannot read state file" in resp.json()["detail"]
+
 
 class TestConfigEndpoint:
     _SECRETS = {
