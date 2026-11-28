@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
 from uniqlo_sales_alerter.models.products import SaleItem
-from uniqlo_sales_alerter.notifications.base import Notifier
+from uniqlo_sales_alerter.notifications.base import NotificationError, Notifier
 from uniqlo_sales_alerter.notifications.console import ConsoleNotifier
 from uniqlo_sales_alerter.notifications.email import EmailNotifier
 from uniqlo_sales_alerter.notifications.html_report import HtmlReportNotifier
@@ -18,76 +19,51 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _log_email_disabled(cfg: EmailChannelConfig) -> None:
-    """Log why the email notifier is disabled."""
+def _email_config_problems(cfg: EmailChannelConfig) -> list[str]:
+    """Reasons an *enabled* email channel cannot send."""
     checks = [
-        (cfg.enabled, "enabled: false"),
         (cfg.smtp_host, "smtp_host is empty"),
         (cfg.from_address, "from_address is empty"),
         (cfg.to_addresses, "to_addresses is empty"),
     ]
-    reasons = [msg for ok, msg in checks if not ok]
-    logger.info("Email disabled because: %s", ", ".join(reasons))
+    return [message for value, message in checks if not value]
 
 
 class NotificationDispatcher:
     """Creates notifiers from config and dispatches deals to all enabled channels.
 
-    Failures in one channel are logged but never prevent other channels from
-    being tried.
+    Channels send concurrently; a failure in one channel is logged and
+    never prevents the others from sending.
     """
 
     def __init__(self, config: AppConfig) -> None:
-        self._config = config
         self._notifiers: list[Notifier] = self._build_notifiers(config)
 
     @staticmethod
     def _build_notifiers(config: AppConfig) -> list[Notifier]:
         notify_cfg = config.notifications
         channels = notify_cfg.channels
-        notifiers: list[Notifier] = []
+        shared = {
+            "server_url": config.full_server_url,
+            "low_stock_threshold": notify_cfg.low_stock_threshold,
+            "ignored_keywords": config.filters.ignored_keywords,
+        }
 
-        server_url = config.full_server_url
-        threshold = notify_cfg.low_stock_threshold
-        keywords = config.filters.ignored_keywords
-
-        telegram = TelegramNotifier(
-            channels.telegram,
-            server_url=server_url,
-            low_stock_threshold=threshold,
-            ignored_keywords=keywords,
-        )
-        notifiers.append(telegram)
-        logger.debug("Registered TelegramNotifier (enabled=%s)", telegram.is_enabled())
-
-        email = EmailNotifier(
-            channels.email,
-            server_url=server_url,
-            low_stock_threshold=threshold,
-            ignored_keywords=keywords,
-        )
-        notifiers.append(email)
-        logger.debug("Registered EmailNotifier (enabled=%s)", email.is_enabled())
-        if not email.is_enabled():
-            _log_email_disabled(channels.email)
-
+        notifiers: list[Notifier] = [
+            TelegramNotifier(channels.telegram, **shared),
+            EmailNotifier(channels.email, **shared),
+        ]
+        if channels.email.enabled and (problems := _email_config_problems(channels.email)):
+            logger.warning("Email is enabled but cannot send: %s", ", ".join(problems))
         if notify_cfg.preview_cli:
-            notifiers.append(ConsoleNotifier(
-                enabled=True,
-                server_url=server_url,
-                low_stock_threshold=threshold,
-                ignored_keywords=keywords,
-            ))
-            logger.debug("Registered ConsoleNotifier (preview_cli)")
+            notifiers.append(ConsoleNotifier(**shared))
         if notify_cfg.preview_html:
-            notifiers.append(HtmlReportNotifier(
-                enabled=True,
-                server_url=server_url,
-                low_stock_threshold=threshold,
-                ignored_keywords=keywords,
-            ))
-            logger.debug("Registered HtmlReportNotifier (preview_html)")
+            notifiers.append(HtmlReportNotifier(**shared))
 
+        for notifier in notifiers:
+            logger.debug(
+                "Registered %s (enabled=%s)", type(notifier).__name__, notifier.is_enabled(),
+            )
         return notifiers
 
     def register(self, notifier: Notifier) -> None:
@@ -100,18 +76,21 @@ class NotificationDispatcher:
             logger.debug("No deals to dispatch — skipping")
             return
 
+        enabled = [notifier for notifier in self._notifiers if notifier.is_enabled()]
         logger.debug(
-            "Dispatching %d deal(s) to %d registered channel(s)",
-            len(deals), len(self._notifiers),
+            "Dispatching %d deal(s) to %d of %d channel(s)",
+            len(deals), len(enabled), len(self._notifiers),
         )
+        await asyncio.gather(*(self._send(notifier, deals) for notifier in enabled))
 
-        for notifier in self._notifiers:
-            name = type(notifier).__name__
-            if not notifier.is_enabled():
-                logger.debug("%s — skipped (disabled)", name)
-                continue
-            try:
-                await notifier.send(deals)
-                logger.info("Sent %d deal(s) via %s", len(deals), name)
-            except Exception:
-                logger.exception("Notification channel %s failed", name)
+    @staticmethod
+    async def _send(notifier: Notifier, deals: list[SaleItem]) -> None:
+        name = type(notifier).__name__
+        try:
+            await notifier.send(deals)
+        except NotificationError as exc:
+            logger.error("%s failed: %s", name, exc)
+        except Exception:  # a broken channel must never take the others down
+            logger.exception("Notification channel %s failed", name)
+        else:
+            logger.info("Sent %d deal(s) via %s", len(deals), name)

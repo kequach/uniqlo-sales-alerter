@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,6 +12,7 @@ from uniqlo_sales_alerter.config import AppConfig, EmailChannelConfig, TelegramC
 from uniqlo_sales_alerter.models.products import is_low_stock
 from uniqlo_sales_alerter.notifications.base import (
     DealActions,
+    NotificationError,
     Notifier,
     _derive_color_image,
     format_rating,
@@ -288,6 +290,33 @@ class TestTelegramNotifierSend:
         assert bot.send_photo.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_flood_control_is_retried_after_the_advised_delay(self, monkeypatch):
+        from telegram.error import RetryAfter
+
+        bot = self._mock_bot(monkeypatch)
+        bot.send_photo.side_effect = [RetryAfter(7), None]
+        sleep = AsyncMock()
+        monkeypatch.setattr("uniqlo_sales_alerter.notifications.telegram.asyncio.sleep", sleep)
+
+        await TelegramNotifier(self._make_config()).send([_sample_deal()])
+
+        assert bot.send_photo.await_count == 2
+        sleep.assert_awaited_once_with(7.0)
+
+    @pytest.mark.asyncio
+    async def test_invalid_token_aborts_with_one_diagnosis(self, monkeypatch):
+        from telegram.error import InvalidToken
+
+        bot = self._mock_bot(monkeypatch)
+        bot.send_photo.side_effect = InvalidToken("bad token")
+
+        with pytest.raises(NotificationError, match="refused the bot token"):
+            await TelegramNotifier(self._make_config()).send(
+                [_sample_deal(), _sample_deal(name="Second")],
+            )
+        assert bot.send_photo.await_count == 1, "no point retrying every deal"
+
+    @pytest.mark.asyncio
     async def test_send_continues_after_telegram_error(self, monkeypatch):
         """A failing deal must not prevent subsequent deals from sending."""
         bot = self._mock_bot(monkeypatch)
@@ -442,12 +471,15 @@ class TestEmailNotifier:
         assert sent_kwargs["start_tls"] is False
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("exc_factory", [
-        lambda m: m.SMTPAuthenticationError(535, "fail"),
-        lambda m: m.SMTPConnectError("refused"),
-        lambda m: m.SMTPTimeoutError("timed out"),
-    ])
-    async def test_send_smtp_errors_raise(self, monkeypatch, exc_factory):
+    @pytest.mark.parametrize("exc_factory,diagnosis", [
+        (lambda m: m.SMTPAuthenticationError(535, "fail"), "authentication failed"),
+        (lambda m: m.SMTPConnectError("refused"), "cannot connect"),
+        (lambda m: m.SMTPTimeoutError("timed out"), "timed out after 30s"),
+        (lambda m: m.SMTPServerDisconnected("gone"), "smtp error"),
+    ], ids=["auth", "connect", "timeout", "other_smtp_error"])
+    async def test_smtp_errors_become_diagnosed_notification_errors(
+        self, monkeypatch, exc_factory, diagnosis,
+    ):
         import aiosmtplib
 
         exc = exc_factory(aiosmtplib)
@@ -457,24 +489,34 @@ class TestEmailNotifier:
 
         monkeypatch.setattr(aiosmtplib, "send", fail)
 
-        with pytest.raises(type(exc)):
+        with pytest.raises(NotificationError) as raised:
             await EmailNotifier(_make_email_cfg()).send([_sample_deal()])
+        assert raised.value.__cause__ is exc
+        assert diagnosis in str(raised.value).lower()
+        assert "smtp.test.com:587" in str(raised.value)
 
     @pytest.mark.asyncio
-    async def test_send_logs_diagnostics_on_failure(self, monkeypatch, caplog):
+    async def test_dispatcher_logs_smtp_failure_on_one_line(self, monkeypatch, caplog):
+        """A diagnosed channel failure is logged once, without a traceback."""
         import aiosmtplib
 
         async def fail_auth(msg, **kwargs):
             raise aiosmtplib.SMTPAuthenticationError(535, "Bad credentials")
 
         monkeypatch.setattr(aiosmtplib, "send", fail_auth)
+        config = AppConfig.model_validate({
+            "notifications": {"channels": {"email": _make_email_cfg(
+                smtp_user="user", smtp_password="wrong",
+            ).model_dump()}},
+        })
 
-        notifier = EmailNotifier(_make_email_cfg(smtp_user="user", smtp_password="wrong"))
-        with pytest.raises(aiosmtplib.SMTPAuthenticationError), caplog.at_level("ERROR"):
-            await notifier.send([_sample_deal()])
+        with caplog.at_level("ERROR"):
+            await NotificationDispatcher(config).dispatch([_sample_deal()])
 
-        assert "authentication failed" in caplog.text.lower()
-        assert "smtp.test.com" in caplog.text
+        errors = [record for record in caplog.records if record.levelname == "ERROR"]
+        assert len(errors) == 1
+        assert "authentication failed for user@smtp.test.com:587" in errors[0].getMessage()
+        assert errors[0].exc_info is None
 
 
 class TestNotificationDispatcher:
@@ -533,6 +575,42 @@ class TestNotificationDispatcher:
 
         await dispatcher.dispatch(deals)
         succeeding.send.assert_awaited_once_with(deals)
+
+    @pytest.mark.asyncio
+    async def test_channels_send_concurrently(self):
+        """A slow channel (e.g. a long Telegram batch) must not hold up the others."""
+        dispatcher = NotificationDispatcher(AppConfig())
+        email_sent = asyncio.Event()
+        finished: list[str] = []
+
+        async def slow_channel(deals):
+            await asyncio.wait_for(email_sent.wait(), timeout=1)
+            finished.append("slow")
+
+        async def fast_channel(deals):
+            email_sent.set()
+            finished.append("fast")
+
+        dispatcher._notifiers = [
+            self._make_notifier(send_side_effect=slow_channel),
+            self._make_notifier(send_side_effect=fast_channel),
+        ]
+        await asyncio.wait_for(dispatcher.dispatch([_sample_deal()]), timeout=5)
+        assert finished == ["fast", "slow"]
+
+    def test_misconfigured_email_is_reported(self, caplog):
+        config = AppConfig.model_validate({
+            "notifications": {"channels": {"email": {"enabled": True}}},
+        })
+        with caplog.at_level("WARNING"):
+            NotificationDispatcher(config)
+        assert "Email is enabled but cannot send" in caplog.text
+        assert "to_addresses is empty" in caplog.text
+
+    def test_disabled_email_is_not_reported(self, caplog):
+        with caplog.at_level("INFO"):
+            NotificationDispatcher(AppConfig())
+        assert "Email" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_register_custom_notifier(self):
@@ -654,6 +732,24 @@ class TestHtmlReportNotifier:
         assert len(html_files) == 1
         content = html_files[0].read_text(encoding="utf-8")
         assert "Test T-Shirt" in content
+
+    @pytest.mark.asyncio
+    async def test_default_output_dir_is_reports_in_working_directory(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr("webbrowser.open", lambda url: None)
+        monkeypatch.chdir(tmp_path)
+        await HtmlReportNotifier(enabled=True).send([_sample_deal()])
+        assert len(list((tmp_path / "reports").glob("uniqlo_deals_*.html"))) == 1
+
+    def test_report_escapes_colour_names_and_sizes(self):
+        deal = _sample_deal(
+            available_sizes=["<S>"], color_names=["<b>RED</b>"],
+            product_urls=[_sample_deal().product_urls[0]],
+        )
+        report = _build_report([deal], _REPORT_TS)
+        assert "<b>RED</b>" not in report and "&lt;b&gt;RED&lt;/b&gt;" in report
+        assert "<S>" not in report and "&lt;S&gt;" in report
 
     @pytest.mark.asyncio
     async def test_send_empty_deals(self, capsys):
@@ -1004,6 +1100,14 @@ class TestDealActionsUnwatch:
         actions = DealActions(deal, "")
         assert actions.unwatch_urls == []
 
+    @pytest.mark.parametrize("is_watched,expected_label", [(True, "Unwatch"), (False, "Watch")])
+    def test_watch_toggle(self, is_watched, expected_label):
+        actions = DealActions(_sample_deal(is_watched=is_watched), self._SERVER)
+        label, urls = actions.watch_toggle
+        assert label == expected_label
+        assert all(f"/{expected_label.lower()}/" in url for _, url in urls)
+        assert len(urls) == 3
+
 
 class TestChangeTagRendering:
     """Per-variant change tags surface in every notification channel."""
@@ -1038,6 +1142,11 @@ class TestChangeTagRendering:
         # Plain deals without variant_changes must not have leftover labels.
         assert "PRICE DROP" not in rendered
         assert "RESTOCKED" not in rendered
+
+    def test_every_change_reason_has_a_label(self):
+        from uniqlo_sales_alerter.models.products import ChangeReason
+        from uniqlo_sales_alerter.notifications.base import format_change_tags
+        assert len(format_change_tags(list(ChangeReason))) == len(ChangeReason)
 
     def test_format_change_tags_orders_and_labels(self):
         from uniqlo_sales_alerter.models.products import ChangeReason

@@ -1,11 +1,13 @@
-"""HTML report notification channel — generates a local file and opens it in the browser."""
+"""HTML report notification channel — writes a local report and opens it in the browser."""
 
 from __future__ import annotations
 
-import html as html_mod
+import html
 import logging
 import webbrowser
 from datetime import datetime, timezone
+from functools import cache
+from importlib.resources import files
 from pathlib import Path
 
 from uniqlo_sales_alerter.models.products import SaleItem
@@ -23,215 +25,14 @@ from uniqlo_sales_alerter.notifications.base import (
 
 logger = logging.getLogger(__name__)
 
-_REPORT_CSS = """\
-  :root {
-    --uq-red: #ED1D24;
-    --uq-dark-red: #c41219;
-    --bg: #f2f2f2;
-    --card-bg: #ffffff;
-    --text: #333333;
-    --muted: #757575;
-    --border: #e0e0e0;
-    --sale-green: #1a8c3a;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #191919;
-      --card-bg: #2a2a2a;
-      --text: #ececec;
-      --muted: #999999;
-      --border: #3a3a3a;
-    }
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    font-family: "Helvetica Neue", Helvetica, Arial,
-      "Hiragino Sans", "Yu Gothic", sans-serif;
-    background: var(--bg); color: var(--text);
-    padding: 0; line-height: 1.5;
-    -webkit-font-smoothing: antialiased;
-  }
+_CSS_PATH = ("static", "report.css")
+_REPORTS_DIR_NAME = "reports"
+_WATCH_GLYPHS = {"Watch": "&#9734;", "Unwatch": "&#9733;"}  # ☆ / ★
 
-  /* ── Header bar ─────────────────────────────────── */
-  header {
-    background: var(--uq-red); color: #fff;
-    padding: 20px 24px; text-align: center;
-  }
-  header .logo {
-    font-size: 1.6rem; font-weight: 800;
-    letter-spacing: .12em; text-transform: uppercase;
-  }
-  header .subtitle {
-    font-size: .82rem; font-weight: 400;
-    opacity: .85; margin-top: 4px;
-  }
 
-  /* ── Stats strip ────────────────────────────────── */
-  .stats {
-    display: flex; justify-content: center; gap: 32px;
-    padding: 14px 24px;
-    background: var(--card-bg);
-    border-bottom: 1px solid var(--border);
-    font-size: .85rem; color: var(--muted);
-  }
-  .stats strong { color: var(--text); }
-
-  /* ── Card grid ──────────────────────────────────── */
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-    gap: 16px; max-width: 1240px;
-    margin: 24px auto; padding: 0 24px;
-  }
-  .card {
-    background: var(--card-bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    display: flex; overflow: hidden;
-    transition: box-shadow .15s, transform .15s;
-  }
-  .card:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 20px rgba(0,0,0,.1);
-  }
-
-  /* ── Card image ─────────────────────────────────── */
-  .card-img {
-    flex: 0 0 140px;
-    display: flex; align-items: center; justify-content: center;
-    background: #fafafa;
-  }
-  @media (prefers-color-scheme: dark) {
-    .card-img { background: #222; }
-  }
-  .card-img img { width: 140px; height: 180px; object-fit: cover; }
-  .no-img {
-    width: 140px; height: 180px;
-    display: flex; align-items: center; justify-content: center;
-    color: var(--muted); font-size: .8rem;
-  }
-
-  /* ── Card body ──────────────────────────────────── */
-  .card-body {
-    padding: 14px 16px; display: flex;
-    flex-direction: column; gap: 8px; flex: 1;
-  }
-  .card-title { font-weight: 700; font-size: .92rem; }
-  .index { color: var(--muted); font-weight: 400; }
-  .badge-watched {
-    background: var(--uq-red); color: #fff;
-    font-size: .6rem; font-weight: 800;
-    letter-spacing: .04em; text-transform: uppercase;
-    padding: 2px 7px; border-radius: 2px;
-    vertical-align: middle; margin-left: 6px;
-  }
-
-  /* ── Colour label ──────────────────────────────── */
-  .color-label {
-    font-size: .78rem; color: var(--muted);
-    font-weight: 600;
-  }
-
-  /* ── Prices ─────────────────────────────────────── */
-  .price-row { font-size: .93rem; }
-  .price-old {
-    text-decoration: line-through; color: var(--muted);
-  }
-  .arrow { margin: 0 4px; color: var(--muted); }
-  .price-sale { color: var(--uq-red); font-weight: 700; }
-  .discount {
-    color: var(--sale-green); font-weight: 700;
-    margin-left: 6px;
-  }
-
-  /* ── Size chips ─────────────────────────────────── */
-  .sizes {
-    display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto;
-    align-items: center;
-  }
-  .size-chip {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 12px;
-    border: 1.5px solid var(--uq-red);
-    border-radius: 2px;
-    color: var(--uq-red); background: transparent;
-    font-size: .76rem; font-weight: 700;
-    text-decoration: none; text-transform: uppercase;
-    transition: background .12s, color .12s;
-  }
-  .size-chip:hover {
-    background: var(--uq-red); color: #fff;
-  }
-  .size-chip .stock-qty {
-    font-size: .65rem; font-weight: 600;
-    opacity: .55;
-  }
-  .size-chip:hover .stock-qty { opacity: .85; }
-  .size-chip.low-stock {
-    border-color: var(--uq-red);
-    background: var(--uq-red); color: #fff;
-  }
-  .size-chip.low-stock .stock-qty {
-    opacity: .85;
-  }
-  .size-chip .change-tag {
-    display: inline-block;
-    margin-left: 4px;
-    padding: 1px 6px;
-    background: #fff;
-    color: var(--uq-red);
-    border-radius: 2px;
-    font-size: .62rem;
-    font-weight: 800;
-    letter-spacing: .05em;
-  }
-  .size-chip:not(.low-stock) .change-tag {
-    background: var(--uq-red);
-    color: #fff;
-  }
-
-  /* ── Watch chip (per-size star) ───────────────── */
-  .watch-chip {
-    display: inline-block; margin-left: 2px;
-    padding: 4px 5px; font-size: .72rem;
-    text-decoration: none; color: var(--muted);
-    border-radius: 2px; vertical-align: middle;
-    transition: color .12s;
-  }
-  .watch-chip:hover { color: var(--uq-red); }
-
-  /* ── Rating ─────────────────────────────────── */
-  .rating {
-    font-size: .78rem; color: var(--muted);
-    font-weight: 600;
-  }
-
-  /* ── Action buttons ─────────────────────────────── */
-  .actions-row {
-    display: flex; gap: 8px; margin-top: 6px;
-  }
-  .action-btn {
-    display: inline-block; padding: 3px 10px;
-    border-radius: 2px; font-size: .68rem; font-weight: 700;
-    text-decoration: none; text-transform: uppercase;
-    letter-spacing: .03em; transition: opacity .12s;
-  }
-  .action-btn:hover { opacity: .8; }
-  .action-ignore {
-    background: var(--border); color: var(--text);
-  }
-  .action-unwatch {
-    background: var(--uq-red); color: #fff;
-  }
-
-  /* ── Footer ─────────────────────────────────────── */
-  footer {
-    text-align: center; color: var(--muted);
-    font-size: .72rem; padding: 24px 0 32px;
-    border-top: 1px solid var(--border);
-    margin: 32px 24px 0;
-  }
-  footer span { color: var(--uq-red); font-weight: 700; }"""
+@cache
+def _report_css() -> str:
+    return files("uniqlo_sales_alerter").joinpath(*_CSS_PATH).read_text(encoding="utf-8").rstrip()
 
 
 def _stock_inline_html(qty: int, status: str, threshold: int) -> tuple[str, bool]:
@@ -242,7 +43,38 @@ def _stock_inline_html(qty: int, status: str, threshold: int) -> tuple[str, bool
     stock_text, is_low = format_stock_suffix(qty, status, threshold)
     if not stock_text:
         return "", False
-    return f'<span class="stock-qty">{html_mod.escape(stock_text)}</span>', is_low
+    return f'<span class="stock-qty">{html.escape(stock_text)}</span>', is_low
+
+
+def _size_chip(deal: SaleItem, idx: int, size_label: str, url: str, threshold: int) -> str:
+    variant = deal.variant_at(idx)
+    stock_span, is_low = _stock_inline_html(variant.quantity, variant.status, threshold)
+    css_class = "size-chip low-stock" if is_low else "size-chip"
+    change_text = variant_change_text(deal, idx)
+    change_span = (
+        f'<span class="change-tag">{html.escape(change_text)}</span>' if change_text else ""
+    )
+    return (
+        f'<a class="{css_class}" href="{url}" target="_blank">'
+        f"{html.escape(size_label)}{stock_span}{change_span}</a>"
+    )
+
+
+def _price_row(deal: SaleItem) -> str:
+    price = format_price(deal)
+    if price.show_strikethrough:
+        return (
+            f'<span class="price-old">{price.original_text}</span>'
+            f'<span class="arrow">&rarr;</span>'
+            f'<span class="price-sale">{price.sale_text}</span>'
+            f'<span class="discount">{price.discount_label}</span>'
+        )
+    if price.show_sale_badge:
+        return (
+            f'<span class="price-sale">{price.sale_text}</span>'
+            f'<span class="discount">{price.discount_label}</span>'
+        )
+    return f'<span class="price-sale">{price.sale_text}</span>'
 
 
 def _render_card(
@@ -252,109 +84,47 @@ def _render_card(
     low_stock_threshold: int = 0,
 ) -> str:
     """Render a single deal as an HTML card fragment."""
-    safe_name = html_mod.escape(deal.name)
-    watched = (
-        '<span class="badge-watched">WATCHED</span>'
-        if deal.is_watched else ""
-    )
+    safe_name = html.escape(deal.name)
+    watched = '<span class="badge-watched">WATCHED</span>' if deal.is_watched else ""
     first_url = deal.product_urls[0] if deal.product_urls else ""
-    best_image = resolve_color_image(
-        first_url, deal.color_images, deal.image_url,
-    )
-    img_inner = (
+    best_image = resolve_color_image(first_url, deal.color_images, deal.image_url)
+    img = (
         f'<img src="{best_image}" alt="{safe_name}" loading="lazy"/>'
         if best_image
         else '<div class="no-img">No image</div>'
     )
-    img = (
-        f'<a href="{first_url}" target="_blank">{img_inner}</a>'
-        if best_image and first_url else img_inner
-    )
-
-    def _size_chip(size_label: str, url: str, i: int) -> str:
-        variant = deal.variant_at(i)
-        stock_span, is_low = _stock_inline_html(
-            variant.quantity, variant.status, low_stock_threshold,
-        )
-        css_class = "size-chip low-stock" if is_low else "size-chip"
-        change_text = variant_change_text(deal, i)
-        change_span = (
-            f'<span class="change-tag">{html_mod.escape(change_text)}</span>'
-            if change_text else ""
-        )
-        return (
-            f'<a class="{css_class}" href="{url}" target="_blank">'
-            f'{size_label}{stock_span}{change_span}</a>'
-        )
+    if best_image and first_url:
+        img = f'<a href="{first_url}" target="_blank">{img}</a>'
 
     actions = DealActions(deal, server_url)
-    if actions.unwatch_urls:
-        unwatch_map = dict(actions.unwatch_urls)
-        size_parts = []
-        for i, (size_label, url) in enumerate(
-            zip(deal.available_sizes, deal.product_urls),
-        ):
-            chip = _size_chip(size_label, url, i)
-            unwatch_url = unwatch_map.get(size_label)
-            if unwatch_url:
-                chip += (
-                    f'<a class="watch-chip" href="{unwatch_url}" '
-                    f'target="_blank" title="Unwatch {size_label}">&#9733;</a>'
-                )
-            size_parts.append(chip)
-    else:
-        watch_map = dict(actions.watch_urls)
-        size_parts = []
-        for i, (size_label, url) in enumerate(
-            zip(deal.available_sizes, deal.product_urls),
-        ):
-            chip = _size_chip(size_label, url, i)
-            watch_url = watch_map.get(size_label)
-            if watch_url:
-                chip += (
-                    f'<a class="watch-chip" href="{watch_url}" '
-                    f'target="_blank" title="Watch {size_label}">&#9734;</a>'
-                )
-            size_parts.append(chip)
-    size_links = " ".join(size_parts) or ", ".join(deal.available_sizes)
+    toggle_label, toggles = actions.watch_toggle
+    toggle_urls = dict(toggles)
+    size_parts: list[str] = []
+    for idx, (size_label, url) in enumerate(zip(deal.available_sizes, deal.product_urls)):
+        chip = _size_chip(deal, idx, size_label, url, low_stock_threshold)
+        if toggle_url := toggle_urls.get(size_label):
+            chip += (
+                f'<a class="watch-chip" href="{toggle_url}" target="_blank" '
+                f'title="{toggle_label} {html.escape(size_label)}">'
+                f"{_WATCH_GLYPHS[toggle_label]}</a>"
+            )
+        size_parts.append(chip)
+    size_links = " ".join(size_parts) or html.escape(", ".join(deal.available_sizes))
 
-    price = format_price(deal)
-    if price.show_strikethrough:
-        price_row = (
-            f'<span class="price-old">{price.original_text}</span>'
-            f'<span class="arrow">&rarr;</span>'
-            f'<span class="price-sale">{price.sale_text}</span>'
-            f'<span class="discount">{price.discount_label}</span>'
-        )
-    elif price.show_sale_badge:
-        price_row = (
-            f'<span class="price-sale">{price.sale_text}</span>'
-            f'<span class="discount">{price.discount_label}</span>'
-        )
-    else:
-        price_row = f'<span class="price-sale">{price.sale_text}</span>'
-
-    action_row = ""
-    if actions.ignore_url:
-        action_row = (
-            '<div class="actions-row">'
-            f'<a class="action-btn action-ignore" '
-            f'href="{actions.ignore_url}" '
-            f'target="_blank">Ignore</a>'
-            '</div>'
-        )
-
+    action_row = (
+        '<div class="actions-row">'
+        f'<a class="action-btn action-ignore" href="{actions.ignore_url}" '
+        'target="_blank">Ignore</a>'
+        "</div>"
+        if actions.ignore_url else ""
+    )
     colors = unique_colors(deal)
     color_row = (
-        f'<div class="color-label">{" &middot; ".join(colors)}</div>'
+        f'<div class="color-label">{" &middot; ".join(html.escape(c) for c in colors)}</div>'
         if colors else ""
     )
-
     rating_text = format_rating(deal)
-    rating_row = (
-        f'<div class="rating">{html_mod.escape(rating_text)}</div>'
-        if rating_text else ""
-    )
+    rating_row = f'<div class="rating">{html.escape(rating_text)}</div>' if rating_text else ""
 
     return f"""
         <div class="card">
@@ -366,7 +136,7 @@ def _render_card(
                 {color_row}
                 {rating_row}
                 <div class="price-row">
-                    {price_row}
+                    {_price_row(deal)}
                 </div>
                 <div class="sizes">{size_links}</div>
                 {action_row}
@@ -383,8 +153,8 @@ def _build_report(
 ) -> str:
     """Build a self-contained HTML page styled in Uniqlo corporate identity."""
     cards = "".join(
-        _render_card(deal, i, server_url, low_stock_threshold)
-        for i, deal in enumerate(deals, 1)
+        _render_card(deal, index, server_url, low_stock_threshold)
+        for index, deal in enumerate(deals, 1)
     )
     timestamp = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     settings_link = (
@@ -392,10 +162,10 @@ def _build_report(
         f' style="text-decoration:none;color:inherit;">Settings</a>'
         if server_url else ""
     )
-    kw_line = ""
-    if ignored_keywords:
-        escaped = ", ".join(html_mod.escape(keyword) for keyword in ignored_keywords)
-        kw_line = f"<br/>Ignored keywords: {escaped}"
+    keywords_line = (
+        "<br/>Ignored keywords: " + ", ".join(html.escape(kw) for kw in ignored_keywords)
+        if ignored_keywords else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -404,7 +174,7 @@ def _build_report(
 <title>UNIQLO Sale Alert — {len(deals)} deal(s)</title>
 {FAVICON_LINK}
 <style>
-{_REPORT_CSS}
+{_report_css()}
 </style>
 </head>
 <body>
@@ -421,13 +191,13 @@ def _build_report(
 </div>
 <footer>Powered by <a href="{PROJECT_URL}"
   style="text-decoration:none;color:inherit;"><span>UNIQLO</span> Sales Alerter</a>{
-  settings_link}{kw_line}</footer>
+  settings_link}{keywords_line}</footer>
 </body>
 </html>"""
 
 
 class HtmlReportNotifier:
-    """Generates an HTML report file and opens it in the default browser."""
+    """Writes an HTML report to ``./reports`` (or *output_dir*) and opens it in a browser."""
 
     def __init__(
         self,
@@ -453,7 +223,7 @@ class HtmlReportNotifier:
             return
 
         now = datetime.now(timezone.utc)
-        html = _build_report(
+        report = _build_report(
             deals,
             now,
             server_url=self._server_url,
@@ -461,15 +231,10 @@ class HtmlReportNotifier:
             ignored_keywords=self._ignored_keywords,
         )
 
-        if self._output_dir:
-            out = Path(self._output_dir)
-        else:
-            out = Path(__file__).resolve().parents[3] / "reports"
-        out.mkdir(parents=True, exist_ok=True)
-
-        stamp = now.strftime("%Y%m%d_%H%M%S")
-        path = out / f"uniqlo_deals_{stamp}.html"
-        path.write_text(html, encoding="utf-8")
+        out_dir = Path(self._output_dir) if self._output_dir else Path.cwd() / _REPORTS_DIR_NAME
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"uniqlo_deals_{now:%Y%m%d_%H%M%S}.html"
+        path.write_text(report, encoding="utf-8")
 
         print(f"\n  HTML report saved to: {path}")
         webbrowser.open(path.as_uri())

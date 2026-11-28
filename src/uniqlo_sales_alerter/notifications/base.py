@@ -1,4 +1,10 @@
-"""Protocol and shared helpers for notification channels."""
+"""Protocol and shared helpers for notification channels.
+
+Every channel (email, Telegram, console, HTML report) renders the same
+information; the business logic for prices, stock labels, ratings, change
+tags, colour images and action links lives here once, and channels only
+decide how to style it.
+"""
 
 from __future__ import annotations
 
@@ -26,9 +32,32 @@ FAVICON_LINK = (
     '</svg>"/>'
 )
 
+TAG_SEPARATOR = " \u00b7 "
+
+
+class NotificationError(Exception):
+    """A channel failed for a reason it has already diagnosed.
+
+    The dispatcher logs the message on one line instead of a traceback;
+    any other exception is treated as a bug and logged with its traceback.
+    """
+
+
+@runtime_checkable
+class Notifier(Protocol):
+    """Structural interface for notification channels.
+
+    Any class with matching ``send`` and ``is_enabled`` signatures is
+    automatically considered a ``Notifier`` — no inheritance required.
+    """
+
+    def is_enabled(self) -> bool: ...
+
+    async def send(self, deals: list[SaleItem]) -> None: ...
+
 
 # ---------------------------------------------------------------------------
-# Shared formatting helpers (used by all notification channels)
+# Prices, stock and ratings
 # ---------------------------------------------------------------------------
 
 
@@ -36,8 +65,9 @@ FAVICON_LINK = (
 class FormattedPrice:
     """Channel-agnostic price data pre-computed from a :class:`SaleItem`.
 
-    Channels only need to decide *how* to render each field (ANSI, HTML,
-    MarkdownV2, etc.) — the business logic lives here once.
+    Exactly one of three states applies: a known discount (strikethrough
+    original price plus ``-X%``), an unknown discount (a ``Sale`` badge),
+    or no discount at all (just the price).
     """
 
     sale_text: str
@@ -51,7 +81,12 @@ def format_price(deal: SaleItem) -> FormattedPrice:
     """Derive display-ready price fields from *deal*."""
     symbol = deal.currency_symbol
     sale = f"{symbol}{deal.sale_price:.2f}"
-    if deal.has_known_discount and deal.discount_percentage > 0:
+    if not deal.has_known_discount:
+        return FormattedPrice(
+            sale_text=sale, original_text="", discount_label="Sale",
+            show_strikethrough=False, show_sale_badge=True,
+        )
+    if deal.discount_percentage > 0:
         return FormattedPrice(
             sale_text=sale,
             original_text=f"{symbol}{deal.original_price:.2f}",
@@ -59,20 +94,9 @@ def format_price(deal: SaleItem) -> FormattedPrice:
             show_strikethrough=True,
             show_sale_badge=False,
         )
-    if not deal.has_known_discount:
-        return FormattedPrice(
-            sale_text=sale,
-            original_text="",
-            discount_label="Sale",
-            show_strikethrough=False,
-            show_sale_badge=True,
-        )
     return FormattedPrice(
-        sale_text=sale,
-        original_text="",
-        discount_label="",
-        show_strikethrough=False,
-        show_sale_badge=False,
+        sale_text=sale, original_text="", discount_label="",
+        show_strikethrough=False, show_sale_badge=False,
     )
 
 
@@ -103,11 +127,15 @@ def format_rating(deal: SaleItem) -> str | None:
     at least one rating so brand-new items aren't polluted with empty stars.
     """
     count = deal.rating_count or 0
-    avg = deal.rating_average
-    if count <= 0 or avg is None:
+    if count <= 0 or deal.rating_average is None:
         return None
     noun = "review" if count == 1 else "reviews"
-    return f"★ {avg:.1f} ({count} {noun})"
+    return f"★ {deal.rating_average:.1f} ({count} {noun})"
+
+
+def unique_colors(deal: SaleItem) -> list[str]:
+    """Deduplicated, non-empty colour names preserving insertion order."""
+    return list(dict.fromkeys(name for name in deal.color_names if name))
 
 
 # ---------------------------------------------------------------------------
@@ -157,22 +185,15 @@ def resolve_color_image(
        entry via :func:`_derive_color_image` (CDN colour substitution).
     3. Return *fallback* (typically the listing's first/representative image).
     """
-    if color_images and url:
-        color_code, _ = parse_variant_codes(url)
-        if color_code:
-            if color_code in color_images:
-                return color_images[color_code]
-            any_url = next(iter(color_images.values()), None)
-            if any_url:
-                derived = _derive_color_image(any_url, color_code)
-                if derived:
-                    return derived
-    return fallback
-
-
-def unique_colors(deal: SaleItem) -> list[str]:
-    """Deduplicated, non-empty colour names preserving insertion order."""
-    return list(dict.fromkeys(name for name in deal.color_names if name))
+    if not (color_images and url):
+        return fallback
+    color_code, _ = parse_variant_codes(url)
+    if not color_code:
+        return fallback
+    if color_code in color_images:
+        return color_images[color_code]
+    any_url = next(iter(color_images.values()))
+    return _derive_color_image(any_url, color_code) or fallback
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +217,8 @@ _REASON_LABELS: dict[ChangeReason, str] = {
     ChangeReason.PRICE_RISE: "PRICE RISE",
 }
 
+_PRICE_REASONS = frozenset({ChangeReason.PRICE_DROP, ChangeReason.PRICE_RISE})
+
 
 def format_change_tags(
     reasons: list[ChangeReason],
@@ -203,94 +226,79 @@ def format_change_tags(
     previous_discount: float | None = None,
     new_discount: float | None = None,
 ) -> list[str]:
-    """Render *reasons* into plain-text labels (one per reason).
+    """Render *reasons* as plain-text labels, de-duplicated, in a fixed order.
 
     For PRICE_DROP/PRICE_RISE, when both discounts are known the label is
     augmented with ``"X% → Y%"``.  Channels join the returned labels
     with their own separator (e.g. ``" · "``).
     """
-    out: list[str] = []
-    seen: set[ChangeReason] = set()
-    ordered = sorted(
-        reasons,
-        key=lambda r: _REASON_ORDER.index(r) if r in _REASON_ORDER else 99,
-    )
-    for r in ordered:
-        if r in seen:
+    present = set(reasons)
+    show_delta = previous_discount is not None and new_discount is not None
+    labels: list[str] = []
+    for reason in _REASON_ORDER:
+        if reason not in present:
             continue
-        seen.add(r)
-        label = _REASON_LABELS.get(r, r.value)
-        if r in (ChangeReason.PRICE_DROP, ChangeReason.PRICE_RISE) \
-                and previous_discount is not None and new_discount is not None:
+        label = _REASON_LABELS[reason]
+        if reason in _PRICE_REASONS and show_delta:
             label = f"{label} {previous_discount:.0f}% \u2192 {new_discount:.0f}%"
-        out.append(label)
-    return out
+        labels.append(label)
+    return labels
 
 
 def variant_change_text(deal: SaleItem, idx: int) -> str:
-    """Convenience: comma-free joined tag string for variant *idx*.
-
-    Returns ``""`` when there are no change reasons for this variant.
-    """
-    if idx >= len(deal.variant_changes):
-        return ""
-    reasons = deal.variant_changes[idx]
-    if not reasons:
+    """Joined change tags for the variant at *idx* (``""`` when unchanged)."""
+    if idx >= len(deal.variant_changes) or not deal.variant_changes[idx]:
         return ""
     tags = format_change_tags(
-        reasons,
+        deal.variant_changes[idx],
         previous_discount=deal.previous_discount,
         new_discount=deal.discount_percentage if deal.has_known_discount else None,
     )
-    return " \u00b7 ".join(tags)
+    return TAG_SEPARATOR.join(tags)
 
 
-@runtime_checkable
-class Notifier(Protocol):
-    """Structural interface for notification channels.
-
-    Any class with matching ``send`` and ``is_enabled`` signatures is
-    automatically considered a ``Notifier`` — no inheritance required.
-    """
-
-    def is_enabled(self) -> bool: ...
-
-    async def send(self, deals: list[SaleItem]) -> None: ...
+# ---------------------------------------------------------------------------
+# Action links (Ignore / Watch / Unwatch)
+# ---------------------------------------------------------------------------
 
 
 class DealActions:
-    """Pre-built action URLs for a single deal."""
+    """Pre-built action URLs for a single deal.
 
-    __slots__ = ("ignore_url", "watch_urls", "unwatch_urls")
+    Everything is empty when no ``server_url`` is configured.
+    ``watch_urls`` and ``unwatch_urls`` pair each size label with its
+    action URL; ``unwatch_urls`` is only populated for watched deals.
+    """
+
+    __slots__ = ("ignore_url", "unwatch_urls", "watch_urls")
 
     def __init__(self, deal: SaleItem, server_url: str) -> None:
+        self.ignore_url = ""
+        self.watch_urls: list[tuple[str, str]] = []
+        self.unwatch_urls: list[tuple[str, str]] = []
         if not server_url:
-            self.ignore_url = ""
-            self.watch_urls: list[tuple[str, str]] = []
-            self.unwatch_urls: list[tuple[str, str]] = []
             return
-        name_enc = quote(deal.name, safe="")
-        self.ignore_url = (
-            f"{server_url}/actions/ignore/{deal.product_id}?name={name_enc}"
-        )
-        self.unwatch_urls = []
-        if deal.is_watched:
-            for size_label, product_url in zip(
-                deal.available_sizes, deal.product_urls,
-            ):
-                color, size_code = parse_variant_codes(product_url)
-                unwatch_action = (
-                    f"{server_url}/actions/unwatch/{deal.product_id}"
-                    f"?name={name_enc}"
-                    f"&color={quote(color, safe='')}"
-                    f"&size={quote(size_code, safe='')}"
-                )
-                self.unwatch_urls.append((size_label, unwatch_action))
-        self.watch_urls = []
+
+        base = f"{server_url}/actions"
+        product_id = quote(deal.product_id, safe="")
+        name = quote(deal.name, safe="")
+        self.ignore_url = f"{base}/ignore/{product_id}?name={name}"
         for size_label, product_url in zip(deal.available_sizes, deal.product_urls):
-            encoded_url = quote(product_url, safe="")
-            watch_action = (
-                f"{server_url}/actions/watch/{deal.product_id}"
-                f"?name={name_enc}&url={encoded_url}"
-            )
-            self.watch_urls.append((size_label, watch_action))
+            self.watch_urls.append((
+                size_label,
+                f"{base}/watch/{product_id}?name={name}&url={quote(product_url, safe='')}",
+            ))
+            if deal.is_watched:
+                color, size = parse_variant_codes(product_url)
+                self.unwatch_urls.append((
+                    size_label,
+                    f"{base}/unwatch/{product_id}?name={name}"
+                    f"&color={quote(color, safe='')}&size={quote(size, safe='')}",
+                ))
+
+    @property
+    def watch_toggle(self) -> tuple[str, list[tuple[str, str]]]:
+        """``("Unwatch", unwatch_urls)`` for watched deals, else ``("Watch", watch_urls)``."""
+        if self.unwatch_urls:
+            return "Unwatch", self.unwatch_urls
+        return "Watch", self.watch_urls

@@ -1,0 +1,208 @@
+  :root {
+    --uq-red: #ED1D24;
+    --uq-dark-red: #c41219;
+    --bg: #f2f2f2;
+    --card-bg: #ffffff;
+    --text: #333333;
+    --muted: #757575;
+    --border: #e0e0e0;
+    --sale-green: #1a8c3a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #191919;
+      --card-bg: #2a2a2a;
+      --text: #ececec;
+      --muted: #999999;
+      --border: #3a3a3a;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Helvetica Neue", Helvetica, Arial,
+      "Hiragino Sans", "Yu Gothic", sans-serif;
+    background: var(--bg); color: var(--text);
+    padding: 0; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ── Header bar ─────────────────────────────────── */
+  header {
+    background: var(--uq-red); color: #fff;
+    padding: 20px 24px; text-align: center;
+  }
+  header .logo {
+    font-size: 1.6rem; font-weight: 800;
+    letter-spacing: .12em; text-transform: uppercase;
+  }
+  header .subtitle {
+    font-size: .82rem; font-weight: 400;
+    opacity: .85; margin-top: 4px;
+  }
+
+  /* ── Stats strip ────────────────────────────────── */
+  .stats {
+    display: flex; justify-content: center; gap: 32px;
+    padding: 14px 24px;
+    background: var(--card-bg);
+    border-bottom: 1px solid var(--border);
+    font-size: .85rem; color: var(--muted);
+  }
+  .stats strong { color: var(--text); }
+
+  /* ── Card grid ──────────────────────────────────── */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 16px; max-width: 1240px;
+    margin: 24px auto; padding: 0 24px;
+  }
+  .card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    display: flex; overflow: hidden;
+    transition: box-shadow .15s, transform .15s;
+  }
+  .card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 20px rgba(0,0,0,.1);
+  }
+
+  /* ── Card image ─────────────────────────────────── */
+  .card-img {
+    flex: 0 0 140px;
+    display: flex; align-items: center; justify-content: center;
+    background: #fafafa;
+  }
+  @media (prefers-color-scheme: dark) {
+    .card-img { background: #222; }
+  }
+  .card-img img { width: 140px; height: 180px; object-fit: cover; }
+  .no-img {
+    width: 140px; height: 180px;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: .8rem;
+  }
+
+  /* ── Card body ──────────────────────────────────── */
+  .card-body {
+    padding: 14px 16px; display: flex;
+    flex-direction: column; gap: 8px; flex: 1;
+  }
+  .card-title { font-weight: 700; font-size: .92rem; }
+  .index { color: var(--muted); font-weight: 400; }
+  .badge-watched {
+    background: var(--uq-red); color: #fff;
+    font-size: .6rem; font-weight: 800;
+    letter-spacing: .04em; text-transform: uppercase;
+    padding: 2px 7px; border-radius: 2px;
+    vertical-align: middle; margin-left: 6px;
+  }
+
+  /* ── Colour label ──────────────────────────────── */
+  .color-label {
+    font-size: .78rem; color: var(--muted);
+    font-weight: 600;
+  }
+
+  /* ── Prices ─────────────────────────────────────── */
+  .price-row { font-size: .93rem; }
+  .price-old {
+    text-decoration: line-through; color: var(--muted);
+  }
+  .arrow { margin: 0 4px; color: var(--muted); }
+  .price-sale { color: var(--uq-red); font-weight: 700; }
+  .discount {
+    color: var(--sale-green); font-weight: 700;
+    margin-left: 6px;
+  }
+
+  /* ── Size chips ─────────────────────────────────── */
+  .sizes {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto;
+    align-items: center;
+  }
+  .size-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 12px;
+    border: 1.5px solid var(--uq-red);
+    border-radius: 2px;
+    color: var(--uq-red); background: transparent;
+    font-size: .76rem; font-weight: 700;
+    text-decoration: none; text-transform: uppercase;
+    transition: background .12s, color .12s;
+  }
+  .size-chip:hover {
+    background: var(--uq-red); color: #fff;
+  }
+  .size-chip .stock-qty {
+    font-size: .65rem; font-weight: 600;
+    opacity: .55;
+  }
+  .size-chip:hover .stock-qty { opacity: .85; }
+  .size-chip.low-stock {
+    border-color: var(--uq-red);
+    background: var(--uq-red); color: #fff;
+  }
+  .size-chip.low-stock .stock-qty {
+    opacity: .85;
+  }
+  .size-chip .change-tag {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 1px 6px;
+    background: #fff;
+    color: var(--uq-red);
+    border-radius: 2px;
+    font-size: .62rem;
+    font-weight: 800;
+    letter-spacing: .05em;
+  }
+  .size-chip:not(.low-stock) .change-tag {
+    background: var(--uq-red);
+    color: #fff;
+  }
+
+  /* ── Watch chip (per-size star) ───────────────── */
+  .watch-chip {
+    display: inline-block; margin-left: 2px;
+    padding: 4px 5px; font-size: .72rem;
+    text-decoration: none; color: var(--muted);
+    border-radius: 2px; vertical-align: middle;
+    transition: color .12s;
+  }
+  .watch-chip:hover { color: var(--uq-red); }
+
+  /* ── Rating ─────────────────────────────────── */
+  .rating {
+    font-size: .78rem; color: var(--muted);
+    font-weight: 600;
+  }
+
+  /* ── Action buttons ─────────────────────────────── */
+  .actions-row {
+    display: flex; gap: 8px; margin-top: 6px;
+  }
+  .action-btn {
+    display: inline-block; padding: 3px 10px;
+    border-radius: 2px; font-size: .68rem; font-weight: 700;
+    text-decoration: none; text-transform: uppercase;
+    letter-spacing: .03em; transition: opacity .12s;
+  }
+  .action-btn:hover { opacity: .8; }
+  .action-ignore {
+    background: var(--border); color: var(--text);
+  }
+  .action-unwatch {
+    background: var(--uq-red); color: #fff;
+  }
+
+  /* ── Footer ─────────────────────────────────────── */
+  footer {
+    text-align: center; color: var(--muted);
+    font-size: .72rem; padding: 24px 0 32px;
+    border-top: 1px solid var(--border);
+    margin: 32px 24px 0;
+  }
+  footer span { color: var(--uq-red); font-weight: 700; }
