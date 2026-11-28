@@ -132,21 +132,11 @@ def build_variant_urls(
     in-stock colour is resolved later by stock verification.
     """
     base = config.product_page_base
-    pid = product.product_id
-    pg = product.price_group
-    style = config.capabilities.url_style
     color = product.representative_color_display_code
-
-    if style == "code":
-        colors = product.representative.get("color", {})
-        color_code = colors.get("code", "")
-        return [
-            build_product_url(base, pid, pg, color_code, size.code, url_style="code")
-            for size in sizes
-        ]
-
     return [
-        build_product_url(base, pid, pg, color, size.display_code)
+        build_product_url(
+            base, product.product_id, product.price_group, color, size.display_code,
+        )
         for size in sizes
     ]
 

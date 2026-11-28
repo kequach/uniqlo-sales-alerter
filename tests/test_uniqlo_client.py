@@ -9,7 +9,6 @@ import pytest
 from uniqlo_sales_alerter.clients.uniqlo import (
     UniqloClient,
     _backoff_seconds,
-    _normalize_v3_product,
     _retry_after,
 )
 from uniqlo_sales_alerter.config import AppConfig
@@ -30,16 +29,8 @@ async def client(config: AppConfig):
     await c.aclose()
 
 
-def _mock_v3_empty(config: AppConfig):
-    """Register an empty-response mock for the v3 endpoint."""
-    empty = make_api_response([], total=0)
-    return curl_mock.get(config.base_url_v3).mock(
-        return_value=FakeResponse(200, json=empty),
-    )
-
-
 class TestFetchSaleProducts:
-    """Tests for the merged v5 + v3 sale product fetching."""
+    """Tests for merging the per-country sale listing sources."""
 
     @pytest.mark.asyncio
     @curl_mock
@@ -49,16 +40,14 @@ class TestFetchSaleProducts:
             for i in range(3)
         ]
         response = make_api_response(products, total=3)
-        empty = make_api_response([], total=0)
-        curl_mock.get(config.base_url).side_effect = [
-            FakeResponse(200, json=response),
-            FakeResponse(200, json=empty),
-        ]
-        _mock_v3_empty(config)
+        route = curl_mock.get(config.base_url).mock(
+            return_value=FakeResponse(200, json=response),
+        )
 
         result = await client.fetch_sale_products()
         assert len(result) == 3
         assert result[0].product_id == "E000000-000"
+        assert route.call_count == 1, "de/de only queries the discount flag"
 
     @pytest.mark.asyncio
     @curl_mock
@@ -82,26 +71,25 @@ class TestFetchSaleProducts:
 
     @pytest.mark.asyncio
     @curl_mock
-    async def test_deduplicates_across_flags(
-        self, client: UniqloClient, config: AppConfig,
-    ):
+    async def test_deduplicates_across_flags(self):
+        cfg = AppConfig.model_validate({"uniqlo": {"country": "id/en"}})
+        c = UniqloClient(cfg)
         same_product = make_raw_product(product_id="E001", promo_price=10.0)
-        discount_resp = make_api_response([same_product], total=1)
-        limited_resp = make_api_response([same_product], total=1)
-        curl_mock.get(config.base_url).side_effect = [
-            FakeResponse(200, json=discount_resp),
-            FakeResponse(200, json=limited_resp),
-        ]
-        _mock_v3_empty(config)
+        route = curl_mock.get(cfg.base_url).mock(
+            return_value=FakeResponse(200, json=make_api_response([same_product], total=1)),
+        )
 
-        result = await client.fetch_sale_products()
+        result = await c.fetch_sale_products()
+        assert route.call_count == 2
         assert len(result) == 1
+        await c.aclose()
 
     @pytest.mark.asyncio
     @curl_mock
-    async def test_sale_products_sends_both_flagcodes(self):
-        """Country with v5_disc+v5_ltd queries both flagCodes."""
-        cfg = AppConfig.model_validate({"uniqlo": {"country": "id/en"}})
+    @pytest.mark.parametrize("country", ["id/en", "ph/en", "th/en", "us/en"])
+    async def test_sends_discount_and_limited_offer_flags(self, country: str):
+        """Countries with v5_disc+v5_ltd (incl. PH/TH since 1.7) query both flagCodes."""
+        cfg = AppConfig.model_validate({"uniqlo": {"country": country}})
         c = UniqloClient(cfg)
         response = make_api_response([], total=0)
         v5_route = curl_mock.get(cfg.base_url).mock(
@@ -111,54 +99,11 @@ class TestFetchSaleProducts:
         await c.fetch_sale_products()
 
         v5_urls = [str(call.request.url) for call in v5_route.calls]
-        assert any("flagCodes=discount" in u for u in v5_urls)
-        assert any("flagCodes=limitedOffer" in u for u in v5_urls)
+        assert sorted(u.split("flagCodes=")[1].split("&")[0] for u in v5_urls) == [
+            "discount", "limitedOffer",
+        ]
+        assert all("/api/commerce/v5/" in u for u in v5_urls)
         await c.aclose()
-
-    @pytest.mark.asyncio
-    @curl_mock
-    async def test_v3_products_merged_with_v5(self):
-        """Country with v5_ltd+v3_disc+v3_ltd merges all sources (e.g. Thailand)."""
-        cfg = AppConfig.model_validate({"uniqlo": {"country": "th/en"}})
-        c = UniqloClient(cfg)
-        v5_product = make_raw_product(product_id="E001", promo_price=10.0)
-        v5_resp = make_api_response([v5_product], total=1)
-        curl_mock.get(cfg.base_url).mock(
-            return_value=FakeResponse(200, json=v5_resp),
-        )
-        v3_product = make_raw_product(product_id="E002", promo_price=15.0)
-        v3_resp = make_api_response([v3_product], total=1)
-        v3_empty = make_api_response([], total=0)
-        curl_mock.get(cfg.base_url_v3).side_effect = [
-            FakeResponse(200, json=v3_resp),
-            FakeResponse(200, json=v3_empty),
-        ]
-
-        result = await c.fetch_sale_products()
-        pids = {p.product_id for p in result}
-        assert pids == {"E001", "E002"}
-        await c.aclose()
-
-    @pytest.mark.asyncio
-    @curl_mock
-    async def test_v3_dedup_with_v5(
-        self, client: UniqloClient, config: AppConfig,
-    ):
-        """Same product from v3 and v5 is deduplicated."""
-        product = make_raw_product(product_id="E001", promo_price=10.0)
-        resp = make_api_response([product], total=1)
-        empty = make_api_response([], total=0)
-        curl_mock.get(config.base_url).side_effect = [
-            FakeResponse(200, json=resp),
-            FakeResponse(200, json=empty),
-        ]
-        curl_mock.get(config.base_url_v3).side_effect = [
-            FakeResponse(200, json=resp),
-            FakeResponse(200, json=empty),
-        ]
-
-        result = await client.fetch_sale_products()
-        assert len(result) == 1
 
 
 class TestSalePathsFetching:
@@ -219,7 +164,6 @@ class TestSalePathsFetching:
         v5_route = curl_mock.get(config.base_url).mock(
             return_value=FakeResponse(200, json=empty),
         )
-        _mock_v3_empty(config)
 
         await client.fetch_sale_products()
 
@@ -311,9 +255,6 @@ class TestErrorHandling:
         curl_mock.get(config.base_url).mock(
             return_value=FakeResponse(200, json=error_resp)
         )
-        curl_mock.get(config.base_url_v3).mock(
-            return_value=FakeResponse(200, json=error_resp)
-        )
 
         result = await client.fetch_sale_products()
         assert result == []
@@ -323,21 +264,12 @@ class TestErrorHandling:
     async def test_handles_http_500(
         self, client: UniqloClient, config: AppConfig
     ):
-        empty = make_api_response([], total=0)
-        curl_mock.get(config.base_url).side_effect = [
-            FakeResponse(500),
-            FakeResponse(500),
-            FakeResponse(500),
-            FakeResponse(200, json=empty),
-            FakeResponse(200, json=empty),
-        ]
-        curl_mock.get(config.base_url_v3).mock(
-            return_value=FakeResponse(200, json=empty),
-        )
+        route = curl_mock.get(config.base_url).mock(return_value=FakeResponse(500))
 
         with patch("uniqlo_sales_alerter.clients.uniqlo.asyncio.sleep"):
             result = await client.fetch_sale_products()
         assert result == []
+        assert route.call_count == 3, "a 5xx page is retried MAX_RETRIES times"
 
     @pytest.mark.asyncio
     @curl_mock
@@ -619,98 +551,3 @@ class TestBackoffHelpers:
     def test_retry_after(self, headers, expected):
         resp = FakeResponse(429, headers=headers)
         assert _retry_after(resp) == expected
-
-
-class TestNormalizeV3Product:
-    """Tests for _normalize_v3_product which adapts v3 data to v5 schema."""
-
-    def test_string_prices_become_floats(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {
-                "base": {"currency": {"code": "THB", "symbol": "THB"}, "value": "590.0000"},
-                "promo": {"currency": {"code": "THB", "symbol": "THB"}, "value": "490.0000"},
-            },
-            "images": {"main": []},
-            "sizes": [],
-            "genderName": "Men",
-            "unisexFlag": "0",
-        }
-        result = _normalize_v3_product(raw)
-        from uniqlo_sales_alerter.models.products import UniqloProduct
-        product = UniqloProduct.model_validate(result)
-        assert product.prices.base.value == 590.0
-        assert product.prices.promo is not None
-        assert product.prices.promo.value == 490.0
-
-    def test_gender_name_mapped_to_category(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {"base": {"value": "100"}, "promo": None},
-            "images": {"main": []},
-            "sizes": [],
-            "genderName": "Women",
-            "unisexFlag": "0",
-        }
-        result = _normalize_v3_product(raw)
-        assert result["genderCategory"] == "WOMEN"
-
-    def test_unisex_flag_overrides_gender(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {"base": {"value": "100"}, "promo": None},
-            "images": {"main": []},
-            "sizes": [],
-            "genderName": "Men",
-            "unisexFlag": "1",
-        }
-        result = _normalize_v3_product(raw)
-        assert result["genderCategory"] == "UNISEX"
-
-    def test_images_list_converted_to_dict(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {"base": {"value": "100"}, "promo": None},
-            "images": {
-                "main": [
-                    {"url": "https://example.com/img1.jpg", "colorCode": "09"},
-                    {"url": "https://example.com/img2.jpg", "colorCode": "01"},
-                ],
-            },
-            "sizes": [],
-            "genderName": "Men",
-        }
-        result = _normalize_v3_product(raw)
-        main = result["images"]["main"]
-        assert isinstance(main, dict)
-        assert main["09"]["image"] == "https://example.com/img1.jpg"
-        assert main["01"]["image"] == "https://example.com/img2.jpg"
-
-    def test_price_group_from_plds(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {"base": {"value": "100"}, "promo": None},
-            "images": {"main": []},
-            "sizes": [],
-            "genderName": "Men",
-            "plds": [{"displayCode": "000", "name": "-"}],
-        }
-        result = _normalize_v3_product(raw)
-        assert result["priceGroup"] == "00"
-
-    def test_default_price_group(self):
-        raw = {
-            "productId": "E001",
-            "name": "Test",
-            "prices": {"base": {"value": "100"}, "promo": None},
-            "images": {"main": []},
-            "sizes": [],
-            "genderName": "Men",
-        }
-        result = _normalize_v3_product(raw)
-        assert result["priceGroup"] == "00"

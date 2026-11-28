@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
+from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
 from uniqlo_sales_alerter.config import (
+    _COUNTRY_CAPABILITIES,
+    SUPPORTED_COUNTRIES,
     AppConfig,
+    ListingSource,
     WatchedVariant,
     _coerce,
     _config_from_env,
@@ -139,6 +143,27 @@ class TestAppConfig:
             "filters": {"ignored_keywords": ["oxford hemd", "oversized"]},
         })
         assert cfg.filters.ignored_keywords == ["oxford hemd", "oversized"]
+
+
+class TestCountryCapabilities:
+    @pytest.mark.parametrize("country", ["ph/en", "th/en"])
+    def test_former_v3_countries_use_v5_discount_and_limited_offer(self, country):
+        caps = AppConfig.model_validate({"uniqlo": {"country": country}}).capabilities
+        assert caps.listing_sources == ("v5_disc", "v5_ltd")
+        assert caps.is_limited is False
+
+    def test_supported_countries_match_registry(self):
+        path_codes = {path.split("/")[0] for path in SUPPORTED_COUNTRIES}
+        assert path_codes == set(_COUNTRY_CAPABILITIES)
+
+    def test_registry_only_uses_known_listing_sources(self):
+        known = set(get_args(ListingSource))
+        for code, caps in _COUNTRY_CAPABILITIES.items():
+            assert set(caps.listing_sources) <= known, code
+
+    def test_unknown_country_falls_back_to_default(self):
+        caps = AppConfig.model_validate({"uniqlo": {"country": "zz/en"}}).capabilities
+        assert caps.listing_sources == ("v5_disc",)
 
 
 class TestLoadConfig:

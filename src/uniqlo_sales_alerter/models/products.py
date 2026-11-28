@@ -74,19 +74,13 @@ def is_low_stock(qty: int, status: str, threshold: int) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class StockVariant:
-    """A single colour+size variant with verified stock data.
-
-    Replaces the raw tuple formerly returned by stock-verification helpers,
-    giving each field a readable name.
-    """
+    """A single in-stock colour+size variant picked by stock verification."""
 
     color_display_code: str
     size_display_code: str
     color_name: str
     quantity: int
     status: str
-    color_code: str
-    size_code: str
 
 
 def parse_variant_codes(url: str) -> tuple[str, str]:
@@ -95,8 +89,9 @@ def parse_variant_codes(url: str) -> tuple[str, str]:
     Handles both URL styles:
 
     * ``colorDisplayCode``/``sizeDisplayCode`` — returned as-is.
-    * ``colorCode``/``sizeCode`` — alphabetic prefix stripped so the
-      returned values are always short display-code form.
+    * ``colorCode``/``sizeCode`` (e.g. ``COL09``/``SMA003``, still accepted
+      by the storefront and used by pre-1.7 PH/TH configs) — the alphabetic
+      prefix is stripped so the result is always in short display-code form.
     """
     params = parse_qs(urlparse(url).query)
 
@@ -124,34 +119,20 @@ def build_product_url(
     price_group: str,
     color: str = "",
     size: str = "",
-    *,
-    url_style: str = "display_code",
 ) -> str:
-    """Reconstruct a Uniqlo product page URL from component fields.
+    """Build a Uniqlo product page URL, optionally preselecting a variant.
 
     ``base`` is :pyattr:`AppConfig.product_page_base` (e.g.
-    ``https://www.uniqlo.com/de/de/products``).
-
-    When *url_style* is ``"code"``, *color* and *size* are full API code
-    values (e.g. ``COL09``, ``SMA003``) and the price group is omitted
-    from the path.  Otherwise they are display codes (``09``, ``003``)
-    and ``/{price_group}`` is appended.
+    ``https://www.uniqlo.com/de/de/products``); *color* and *size* are
+    display codes such as ``09`` and ``003``.
     """
-    params: list[str] = []
-    if url_style == "code":
-        if color:
-            params.append(f"colorCode={color}")
-        if size:
-            params.append(f"sizeCode={size}")
-        qs = ("?" + "&".join(params)) if params else ""
-        return f"{base}/{product_id}{qs}"
-
-    if color:
-        params.append(f"colorDisplayCode={color}")
-    if size:
-        params.append(f"sizeDisplayCode={size}")
-    qs = ("?" + "&".join(params)) if params else ""
-    return f"{base}/{product_id}/{price_group}{qs}"
+    params = [
+        f"{name}={value}"
+        for name, value in (("colorDisplayCode", color), ("sizeDisplayCode", size))
+        if value
+    ]
+    query = f"?{'&'.join(params)}" if params else ""
+    return f"{base}/{product_id}/{price_group}{query}"
 
 
 # ---------------------------------------------------------------------------
@@ -180,16 +161,9 @@ class UniqloPriceInfo(BaseModel):
 
 
 class UniqloSize(BaseModel):
-    """A single size option with its API codes.
-
-    ``code`` is the full API code (e.g. ``SMA003``, ``INS027``, ``KAG140``)
-    used in ``colorCode``/``sizeCode`` URL params for v3-storefront countries.
-    ``display_code`` is the shorter numeric portion (e.g. ``003``, ``027``)
-    used in ``colorDisplayCode``/``sizeDisplayCode`` URL params.
-    """
+    """A single size option: its label (e.g. ``M``) and display code (``004``)."""
 
     name: str
-    code: str = ""
     display_code: str = Field(default="", alias="displayCode")
 
 
@@ -208,7 +182,6 @@ class UniqloProduct(BaseModel, populate_by_name=True):
     images: dict[str, Any] = Field(default_factory=dict)
     price_group: str = Field(default="", alias="priceGroup")
     rating: dict[str, Any] = Field(default_factory=dict)
-    representative: dict[str, Any] = Field(default_factory=dict)
     representative_color_display_code: str = Field(
         default="", alias="representativeColorDisplayCode"
     )

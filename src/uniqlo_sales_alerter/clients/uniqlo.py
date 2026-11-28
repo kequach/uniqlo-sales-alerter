@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from curl_cffi import requests as curl_requests
@@ -29,6 +28,14 @@ _DEFAULT_RATE_LIMIT_WAIT = 5.0
 _MAX_RATE_LIMIT_WAIT = 60.0
 _HTTP_FAILURE_PARAMS = {"httpFailure": "true"}
 
+#: Query parameters for each flag-based listing source in
+#: :attr:`CountryCapabilities.listing_sources` (``sale_paths`` is handled
+#: separately because it expands to one query per configured path ID).
+_FLAG_SOURCE_PARAMS: dict[str, dict[str, str]] = {
+    "v5_disc": {"flagCodes": "discount"},
+    "v5_ltd": {"flagCodes": "limitedOffer"},
+}
+
 
 def _backoff_seconds(attempt: int, *, jitter: bool = True) -> float:
     """Exponential backoff: 2, 4, 8 … seconds, with optional random jitter."""
@@ -47,56 +54,6 @@ def _retry_after(response: curl_requests.Response) -> float | None:
         return min(float(value), _MAX_RATE_LIMIT_WAIT)
     except ValueError:
         return None
-
-
-def _normalize_v3_product(raw: dict[str, Any]) -> dict[str, Any]:
-    """Transform a v3 API product dict into the v5 schema expected by our models.
-
-    Key differences handled:
-    * ``prices.*.value`` — string in v3, float in v5
-    * ``isDualPrice``   — absent in v3
-    * ``genderCategory``— absent in v3 (``genderName`` used instead)
-    * ``images.main``   — list in v3, dict keyed by colorCode in v5
-    * ``priceGroup``    — absent in v3 (derived from ``plds`` or defaults to ``"00"``)
-    """
-    product = dict(raw)
-
-    # Gender: v3 has 'genderName' (title-case) instead of 'genderCategory' (UPPER)
-    gender = product.pop("genderName", "")
-    if product.get("unisexFlag") in ("1", 1, True):
-        gender = "UNISEX"
-    product.setdefault("genderCategory", gender.upper() if gender else "")
-
-    # Price group: extract from plds or default
-    plds = product.get("plds")
-    if plds and isinstance(plds, list) and plds:
-        display_code = plds[0].get("displayCode", "000")
-        product.setdefault("priceGroup", display_code.lstrip("0") or "00")
-    product.setdefault("priceGroup", "00")
-
-    # Representative color: v3 has it nested under representative.color
-    if "representativeColorDisplayCode" not in product:
-        rep_color = (
-            product.get("representative", {})
-            .get("color", {})
-            .get("displayCode", "")
-        )
-        if rep_color:
-            product["representativeColorDisplayCode"] = rep_color
-
-    # Images: v3 main is a list of {url, colorCode}; v5 is {colorCode: {image: url}}
-    images = product.get("images", {})
-    main_list = images.get("main")
-    if isinstance(main_list, list):
-        main_dict: dict[str, dict[str, Any]] = {}
-        for entry in main_list:
-            if isinstance(entry, dict) and "url" in entry:
-                color_code = entry.get("colorCode", "00")
-                main_dict[color_code] = {"image": entry["url"]}
-        images["main"] = main_dict
-        product["images"] = images
-
-    return product
 
 
 class UniqloClient:
@@ -120,7 +77,6 @@ class UniqloClient:
     def __init__(self, config: AppConfig) -> None:
         self._config = config
         self._base_url = config.base_url
-        self._base_url_v3 = config.base_url_v3
         self._headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "application/json",
@@ -235,49 +191,29 @@ class UniqloClient:
     # Public API
     # ------------------------------------------------------------------
 
-    _SOURCE_PARAMS: dict[str, tuple[str, dict[str, str]]] = {
-        "v5_disc": ("v5", {"flagCodes": "discount"}),
-        "v5_ltd": ("v5", {"flagCodes": "limitedOffer"}),
-        "v3_disc": ("v3", {"flagCodes": "discount"}),
-        "v3_ltd": ("v3", {"flagCodes": "limitedOffer"}),
-    }
-
-    def _fetch_source(self, source: str) -> Awaitable[list[UniqloProduct]]:
-        """Return a coroutine for the named listing source."""
-        version, params = self._SOURCE_PARAMS[source]
-        if version == "v3":
-            return self._fetch_all_v3(extra_params=params)
-        return self._fetch_all(extra_params=params)
-
     async def fetch_sale_products(self) -> list[UniqloProduct]:
         """Fetch products flagged as on sale.
 
-        Only queries the listing endpoints that actually return data for
-        the configured country, as determined by :pyattr:`CountryCapabilities.listing_sources`.
-        Results from all sources are merged and deduplicated by product ID.
+        Only queries the listing sources that return data for the configured
+        country (see :attr:`CountryCapabilities.listing_sources`).  Results
+        from all sources are merged and deduplicated by product ID.
         """
-        caps = self._config.capabilities
-        sources = caps.listing_sources
-
-        tasks: list[asyncio.Task] = []
-        labels: list[str] = []
-        for src in sources:
-            if src == "sale_paths":
+        queries: dict[str, dict[str, str]] = {}
+        for source in self._config.capabilities.listing_sources:
+            if source == "sale_paths":
                 for path_id in self._config.uniqlo.sale_paths:
-                    tasks.append(self._fetch_all(
-                        extra_params={"path": path_id},
-                    ))
-                    labels.append(f"path:{path_id}")
-            elif src in self._SOURCE_PARAMS:
-                tasks.append(self._fetch_source(src))
-                labels.append(src)
+                    queries[f"path:{path_id}"] = {"path": path_id}
+            else:
+                queries[source] = _FLAG_SOURCE_PARAMS[source]
 
-        results = await asyncio.gather(*tasks)
+        results = await asyncio.gather(
+            *(self._fetch_all(extra_params=params) for params in queries.values()),
+        )
 
         seen: set[str] = set()
         merged: list[UniqloProduct] = []
         counts: dict[str, int] = {}
-        for label, batch in zip(labels, results):
+        for label, batch in zip(queries, results):
             count = 0
             for product in batch:
                 if product.product_id not in seen:
@@ -357,56 +293,27 @@ class UniqloClient:
     # Pagination
     # ------------------------------------------------------------------
 
-    async def _paginate(
-        self,
-        fetch_page: Callable[
-            [int, dict[str, str] | None],
-            Awaitable[UniqloApiResponse | None],
-        ],
-        extra_params: dict[str, str] | None = None,
-        *,
-        label: str = "",
+    async def _fetch_all(
+        self, extra_params: dict[str, str] | None = None,
     ) -> list[UniqloProduct]:
-        """Generic paginator shared by v5 and v3 endpoints."""
+        """Fetch every page of the products listing for *extra_params*."""
         all_products: list[UniqloProduct] = []
         offset = 0
 
         while True:
-            page = await fetch_page(offset, extra_params)
+            page = await self._fetch_page(offset, extra_params)
             if page is None:
                 break
 
             all_products.extend(page.result.items)
             total = page.result.pagination.total
             offset += PAGE_SIZE
-
-            logger.debug(
-                "Fetched %d / %d products%s",
-                len(all_products), total,
-                f" ({label})" if label else "",
-            )
+            logger.debug("Fetched %d / %d products", len(all_products), total)
 
             if offset >= total:
                 break
 
-        if all_products:
-            logger.debug(
-                "Fetched %d products in total%s",
-                len(all_products),
-                f" ({label})" if label else "",
-            )
         return all_products
-
-    async def _fetch_all(
-        self, extra_params: dict[str, str] | None = None,
-    ) -> list[UniqloProduct]:
-        return await self._paginate(self._fetch_page, extra_params)
-
-    async def _fetch_all_v3(
-        self, extra_params: dict[str, str] | None = None,
-    ) -> list[UniqloProduct]:
-        """Paginate the v3 products endpoint and normalise each item to v5 format."""
-        return await self._paginate(self._fetch_page_v3, extra_params, label="v3")
 
     async def _fetch_page(
         self,
@@ -438,46 +345,5 @@ class UniqloClient:
         except Exception:
             logger.exception(
                 "Failed to fetch page at offset %d", offset,
-            )
-            return None
-
-    # ------------------------------------------------------------------
-    # v3 API support (used by Thailand, Philippines, …)
-    # ------------------------------------------------------------------
-
-    async def _fetch_page_v3(
-        self,
-        offset: int,
-        extra_params: dict[str, str] | None = None,
-    ) -> UniqloApiResponse | None:
-        params: dict[str, Any] = {
-            "offset": offset,
-            "limit": PAGE_SIZE,
-            **_HTTP_FAILURE_PARAMS,
-        }
-        if extra_params:
-            params.update(extra_params)
-
-        try:
-            resp = await self._request(
-                self._base_url_v3,
-                params=params,
-                label=f"v3-page(offset={offset})",
-            )
-            data = resp.json()
-
-            if data.get("status") != "ok":
-                logger.error("v3 API returned non-ok status: %s", data)
-                return None
-
-            items = data.get("result", {}).get("items", [])
-            data["result"]["items"] = [
-                _normalize_v3_product(item) for item in items
-            ]
-            return UniqloApiResponse.model_validate(data)
-
-        except Exception:
-            logger.exception(
-                "Failed to fetch v3 page at offset %d", offset,
             )
             return None

@@ -284,34 +284,3 @@ class SaleChecker:
         for wv in variants:
             by_product.setdefault(wv.id.upper(), []).append(wv)
         return set(by_product.keys()), by_product
-
-    # ------------------------------------------------------------------
-    # Legacy static method kept for test compatibility
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _pick_in_stock_variant(
-        size_name: str,
-        l2s: list[dict],
-        stock_map: dict[str, dict],
-        wanted_sizes: set[str],
-        preferred_color: str | None = None,
-    ) -> tuple[str, str, str, int, str, str, str] | None:
-        """Thin wrapper around :func:`stock.pick_in_stock_variant`.
-
-        Returns a plain tuple for backward compatibility with existing
-        tests.  New code should use :func:`stock.pick_in_stock_variant`
-        which returns a :class:`StockVariant`.
-        """
-        from uniqlo_sales_alerter.services.stock import pick_in_stock_variant
-
-        sv = pick_in_stock_variant(
-            size_name, l2s, stock_map, wanted_sizes,
-            preferred_color=preferred_color,
-        )
-        if sv is None:
-            return None
-        return (
-            sv.color_display_code, sv.size_display_code, sv.color_name,
-            sv.quantity, sv.status, sv.color_code, sv.size_code,
-        )

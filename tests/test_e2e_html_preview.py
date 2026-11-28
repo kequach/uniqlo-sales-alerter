@@ -22,10 +22,11 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from curl_cffi import requests as curl_requests
+from curl_cffi.requests.exceptions import HTTPError as CurlHTTPError
 from curl_cffi.requests.exceptions import RequestException as CurlRequestException
 
-from uniqlo_sales_alerter.clients.uniqlo import UniqloClient
-from uniqlo_sales_alerter.config import AppConfig
+from uniqlo_sales_alerter.clients.uniqlo import _FLAG_SOURCE_PARAMS, UniqloClient
+from uniqlo_sales_alerter.config import SUPPORTED_COUNTRIES, AppConfig
 from uniqlo_sales_alerter.models.products import SaleItem
 from uniqlo_sales_alerter.notifications.html_report import (
     HtmlReportNotifier,
@@ -35,6 +36,7 @@ from uniqlo_sales_alerter.notifications.html_report import (
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
 
 _E2E_TIMEOUT = 30
+_BOT_MANAGER_STATUSES = frozenset({403, 429})
 
 
 def _api_reachable(country_code: str = "de", lang: str = "de") -> bool:
@@ -379,139 +381,6 @@ class TestProductUrlsResolvable:
 
 
 # ---------------------------------------------------------------------------
-# SEA country e2e tests (stock_api="none" countries)
-# ---------------------------------------------------------------------------
-
-_SEA_COUNTRIES = [
-    pytest.param("ph/en", id="philippines"),
-    pytest.param("th/en", id="thailand"),
-]
-
-
-class TestSeaCountryPipeline:
-    """Verify the full pipeline works for countries with unreliable stock APIs.
-
-    PH and TH use v3 listing endpoints and have ``stock_api="none"`` in the
-    capabilities registry.  Each country's pipeline runs at most once — the
-    result is cached and shared across all tests in this class.
-    """
-
-    @pytest.mark.parametrize("country", _SEA_COUNTRIES)
-    async def test_sea_pipeline_returns_deals(self, country: str):
-        """Full pipeline for a SEA country produces valid deals."""
-        data = await _get_country_data(country)
-        assert data.config.capabilities.stock_api == "none", (
-            f"Expected stock_api='none' for {country}"
-        )
-
-        if not data.matching_deals:
-            pytest.skip(
-                f"Live sale check for {country} returned zero deals — "
-                "API may be rate-limiting or there are no sale items."
-            )
-
-        for deal in data.matching_deals:
-            assert deal.product_id, "product_id must not be empty"
-            assert deal.name, "name must not be empty"
-            assert deal.sale_price > 0, (
-                f"{deal.product_id}: sale_price must be positive"
-            )
-            assert deal.available_sizes, (
-                f"{deal.product_id}: must have at least one size"
-            )
-
-    @pytest.mark.parametrize("country", _SEA_COUNTRIES)
-    async def test_sea_no_items_dropped(self, country: str):
-        """stock_api='none' countries must never drop items during verification."""
-        data = await _get_country_data(country)
-
-        if not data.raw_products:
-            pytest.skip(
-                f"No sale products returned for {country} — "
-                "API may be rate-limiting."
-            )
-
-        assert len(data.matching_deals) == data.pre_verify_count, (
-            f"stock_api='none' must not drop any items: "
-            f"had {data.pre_verify_count}, got {len(data.matching_deals)}"
-        )
-
-    @pytest.mark.parametrize("country", _SEA_COUNTRIES)
-    async def test_sea_listing_not_truncated(self, country: str):
-        """Pagination must retrieve all available items, not just one page."""
-        data = await _get_country_data(country)
-
-        if not data.raw_products:
-            pytest.skip(
-                f"No sale products returned for {country} — "
-                "API may be rate-limiting."
-            )
-
-        assert len(data.raw_products) >= 50, (
-            f"Expected at least 50 raw sale products for {country}, "
-            f"got {len(data.raw_products)} — pagination may be truncated"
-        )
-
-    @pytest.mark.parametrize("country", _SEA_COUNTRIES)
-    async def test_sea_urls_use_code_style(self, country: str):
-        """SEA countries must use colorCode/sizeCode URL format."""
-        data = await _get_country_data(country)
-        assert data.config.capabilities.url_style == "code"
-
-        if not data.matching_deals:
-            pytest.skip(f"No deals for {country}")
-
-        for deal in data.matching_deals:
-            for url in deal.product_urls:
-                if not url:
-                    continue
-                qs = parse_qs(urlparse(url).query)
-                assert "colorCode" in qs, (
-                    f"SEA URL must use colorCode, got: {url}"
-                )
-                assert "sizeCode" in qs, (
-                    f"SEA URL must use sizeCode, got: {url}"
-                )
-                assert "colorDisplayCode" not in qs, (
-                    f"SEA URL must NOT use colorDisplayCode: {url}"
-                )
-                path = urlparse(url).path
-                parts = path.rstrip("/").split("/")
-                product_idx = next(
-                    (i for i, p in enumerate(parts) if p == "products"),
-                    -1,
-                )
-                assert product_idx >= 0
-                after_pid = product_idx + 2
-                assert after_pid >= len(parts), (
-                    f"code-style URL must not have /{parts[after_pid]} "
-                    f"price-group segment: {url}"
-                )
-
-    @pytest.mark.parametrize("country", _SEA_COUNTRIES)
-    async def test_sea_products_resolvable(self, country: str):
-        """A sample of SEA products must be resolvable via the L2 endpoint."""
-        data = await _get_country_data(country)
-
-        if not data.matching_deals:
-            pytest.skip(f"No deals for {country}")
-
-        sample = data.matching_deals[:5]
-        client = UniqloClient(data.config)
-        try:
-            for deal in sample:
-                l2s = await client.fetch_product_l2s(
-                    deal.product_id, deal.price_group,
-                )
-                assert l2s, (
-                    f"Product {deal.product_id} not resolvable via L2 "
-                    f"endpoint for {country}"
-                )
-        finally:
-            await client.aclose()
-
-
-# ---------------------------------------------------------------------------
 # Representative country sweep — one per distinct API style
 # ---------------------------------------------------------------------------
 #
@@ -520,19 +389,15 @@ class TestSeaCountryPipeline:
 # group share identical code paths; testing all 21 would only add API
 # pressure and flakiness.
 #
-#   Style                           listing_sources              stock  url     Representative
-#   ─────────────────────────────── ──────────────────────────── ────── ─────── ──────────────
-#   v5 discount only                (v5_disc,)                   v5     disp    de
-#   v5 discount + limitedOffer      (v5_disc, v5_ltd)            v5     disp    id
-#   v3 only                         (v3_disc, v3_ltd)            none   code    ph
-#   v5 + v3 mixed                   (v5_ltd, v3_disc, v3_ltd)    none   code    th
-#   v5 discount + sale_paths        (v5_disc, sale_paths)        v5     disp    sg
+#   Style                           listing_sources              Representative
+#   ─────────────────────────────── ──────────────────────────── ──────────────
+#   v5 discount only                (v5_disc,)                   de
+#   v5 discount + limitedOffer      (v5_disc, v5_ltd)            id
+#   v5 discount + sale_paths        (v5_disc, sale_paths)        sg
 
 _REPRESENTATIVE_STYLES: dict[str, str] = {
     "de/de": "v5_disc",
     "id/en": "v5_disc+v5_ltd",
-    "ph/en": "v3_disc+v3_ltd",
-    "th/en": "v5_ltd+v3",
     "sg/en": "v5_disc+sale_paths",
 }
 
@@ -546,8 +411,8 @@ class TestCountrySweep:
     """Verify URL format and product resolvability for each API style.
 
     One representative country per distinct ``CountryCapabilities``
-    combination.  DE, PH, and TH are already cached by earlier test
-    classes, so this sweep only triggers new fetches for ID and SG.
+    combination.  DE is already cached by earlier test classes, so this
+    sweep only triggers new fetches for ID and SG.
 
     A warmup test pre-fetches all representatives concurrently so that
     the individual parametrized tests read from cache.
@@ -563,7 +428,6 @@ class TestCountrySweep:
     @pytest.mark.parametrize("country", _REPRESENTATIVE_COUNTRIES)
     async def test_url_format_and_resolvability(self, country: str):
         data = await _get_country_data(country)
-        caps = data.config.capabilities
 
         if not data.matching_deals:
             pytest.skip(f"No deals for {country}")
@@ -580,56 +444,86 @@ class TestCountrySweep:
                     f"URL must be on uniqlo.com: {url}"
                 )
                 qs = parse_qs(parsed.query)
-
-                if caps.url_style == "code":
-                    assert "colorCode" in qs, (
-                        f"Expected colorCode in {url}"
-                    )
-                    assert "sizeCode" in qs, (
-                        f"Expected sizeCode in {url}"
-                    )
-                else:
-                    assert "colorDisplayCode" in qs, (
-                        f"Expected colorDisplayCode in {url}"
-                    )
-                    assert "sizeDisplayCode" in qs, (
-                        f"Expected sizeDisplayCode in {url}"
-                    )
+                assert "colorDisplayCode" in qs, f"Expected colorDisplayCode in {url}"
+                assert "sizeDisplayCode" in qs, f"Expected sizeDisplayCode in {url}"
 
     @pytest.mark.parametrize("country", _REPRESENTATIVE_COUNTRIES)
     async def test_products_resolvable(self, country: str):
         """Spot-check that a sample of products can be re-fetched via the API."""
         data = await _get_country_data(country)
-        caps = data.config.capabilities
 
         if not data.matching_deals:
             pytest.skip(f"No deals for {country}")
 
         sample = data.matching_deals[:3]
+        ids = [deal.product_id for deal in sample]
         client = UniqloClient(data.config)
         try:
-            if caps.stock_api == "none":
-                for deal in sample:
-                    l2s = await client.fetch_product_l2s(
-                        deal.product_id, deal.price_group,
-                    )
-                    assert l2s, (
-                        f"Product {deal.product_id} not resolvable "
-                        f"via L2 for {country}"
-                    )
-            else:
-                ids = [d.product_id for d in sample]
-                refetched = await client.fetch_products_by_ids(ids)
-                found_ids = {p.product_id for p in refetched}
-                assert found_ids, (
-                    f"fetch_products_by_ids returned nothing for {ids}"
-                )
-                missing = [
-                    d.product_id for d in sample
-                    if d.product_id not in found_ids
-                ]
-                assert len(missing) < len(sample), (
-                    f"None of {ids} resolvable via API"
-                )
+            refetched = await client.fetch_products_by_ids(ids)
         finally:
             await client.aclose()
+
+        found_ids = {product.product_id for product in refetched}
+        assert found_ids, f"fetch_products_by_ids returned nothing for {ids}"
+        missing = [pid for pid in ids if pid not in found_ids]
+        assert len(missing) < len(sample), f"None of {ids} resolvable via API"
+
+
+# ---------------------------------------------------------------------------
+# Every supported storefront — cheap listing probe
+# ---------------------------------------------------------------------------
+
+
+async def _listing_total(client: UniqloClient, config: AppConfig, source: str) -> int:
+    """Return the listing total for one flag source, requesting a single item.
+
+    Skips (rather than fails) when Akamai's bot manager blocks the request —
+    that says nothing about the endpoint itself, whereas a retired endpoint
+    answers 404 and fails the test.
+    """
+    try:
+        resp = await client._request(
+            config.base_url,
+            params={
+                "offset": 0, "limit": 1, "httpFailure": "true",
+                **_FLAG_SOURCE_PARAMS[source],
+            },
+            label=f"probe({config.uniqlo.country}, {source})",
+        )
+    except CurlHTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status in _BOT_MANAGER_STATUSES:
+            pytest.skip(f"{config.uniqlo.country} blocked by the bot manager (HTTP {status})")
+        raise
+    data = resp.json()
+    assert data.get("status") == "ok", (
+        f"{source} returned a non-ok status for {config.uniqlo.country}: {data}"
+    )
+    return data["result"]["pagination"]["total"]
+
+
+class TestEveryCountryListing:
+    """Every supported storefront's listing sources must still return products.
+
+    One single-item request per flag source and country is cheap enough to
+    cover all countries, and catches per-country API migrations (such as
+    Uniqlo retiring the v3 listing API for PH/TH) that the representative
+    sweep above cannot see.
+    """
+
+    @pytest.mark.parametrize("country", list(SUPPORTED_COUNTRIES))
+    async def test_listing_sources_return_products(self, country: str):
+        config = AppConfig.model_validate({"uniqlo": {"country": country}})
+        sources = [
+            source for source in config.capabilities.listing_sources
+            if source in _FLAG_SOURCE_PARAMS
+        ]
+        client = UniqloClient(config)
+        try:
+            totals = {
+                source: await _listing_total(client, config, source)
+                for source in sources
+            }
+        finally:
+            await client.aclose()
+        assert sum(totals.values()) > 0, f"No sale products listed for {country}: {totals}"

@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from uniqlo_sales_alerter.config import AppConfig
-from uniqlo_sales_alerter.models.products import ChangeReason, UniqloProduct
+from uniqlo_sales_alerter.models.products import ChangeReason, StockVariant, UniqloProduct
 from uniqlo_sales_alerter.services.sale_checker import SaleChecker
 from uniqlo_sales_alerter.services.state import SeenVariantStore
+from uniqlo_sales_alerter.services.stock import pick_in_stock_variant
 
 from .conftest import make_raw_product, noop_verify, noop_watched_fetch, sample_deal
 
@@ -353,21 +354,20 @@ def _make_l2(size_name: str, size_dc: str, color_name: str, color_dc: str, l2id:
     """Helper to build a minimal L2 variant dict."""
     return {
         "l2Id": l2id,
-        "size": {
-            "name": size_name,
-            "displayCode": size_dc,
-            "code": f"SMA{size_dc}",
-        },
-        "color": {
-            "name": color_name,
-            "displayCode": color_dc,
-            "code": f"COL{color_dc}",
-        },
+        "size": {"name": size_name, "displayCode": size_dc},
+        "color": {"name": color_name, "displayCode": color_dc},
     }
 
 
 class TestStockVerification:
-    """Tests for _pick_in_stock_variant and _verify_stock."""
+    """Tests for pick_in_stock_variant and stock verification."""
+
+    @staticmethod
+    def _variant(color_dc: str, color_name: str, qty: int, status: str = "IN_STOCK"):
+        return StockVariant(
+            color_display_code=color_dc, size_display_code="004",
+            color_name=color_name, quantity=qty, status=status,
+        )
 
     def test_picks_highest_quantity_color(self):
         l2s = [
@@ -378,14 +378,12 @@ class TestStockVerification:
             "A1": {"statusCode": "LOW_STOCK", "quantity": 1},
             "A2": {"statusCode": "IN_STOCK", "quantity": 50},
         }
-        result = SaleChecker._pick_in_stock_variant("M", l2s, stock, {"M"})
-        assert result == ("64", "004", "BLUE", 50, "IN_STOCK", "COL64", "SMA004")
+        assert pick_in_stock_variant("M", l2s, stock) == self._variant("64", "BLUE", 50)
 
     def test_returns_none_when_all_out_of_stock(self):
         l2s = [_make_l2("M", "004", "RED", "15", "A1")]
         stock = {"A1": {"statusCode": "STOCK_OUT", "quantity": 0}}
-        result = SaleChecker._pick_in_stock_variant("M", l2s, stock, {"M"})
-        assert result is None
+        assert pick_in_stock_variant("M", l2s, stock) is None
 
     def test_ignores_wrong_sizes(self):
         l2s = [
@@ -396,8 +394,13 @@ class TestStockVerification:
             "A1": {"statusCode": "IN_STOCK", "quantity": 100},
             "A2": {"statusCode": "STOCK_OUT", "quantity": 0},
         }
-        result = SaleChecker._pick_in_stock_variant("M", l2s, stock, {"M"})
-        assert result is None  # only M matters, and it's out
+        assert pick_in_stock_variant("M", l2s, stock) is None  # only M matters, and it's out
+
+    def test_size_match_is_case_insensitive(self):
+        l2s = [_make_l2("One Size", "999", "RED", "15", "A1")]
+        stock = {"A1": {"statusCode": "IN_STOCK", "quantity": 3}}
+        variant = pick_in_stock_variant("ONE SIZE", l2s, stock)
+        assert variant is not None and variant.color_name == "RED"
 
     def test_preferred_color_wins_over_higher_quantity(self):
         """When a watched URL specifies a color, it is preferred if in stock."""
@@ -409,10 +412,8 @@ class TestStockVerification:
             "A1": {"statusCode": "IN_STOCK", "quantity": 5},
             "A2": {"statusCode": "IN_STOCK", "quantity": 50},
         }
-        result = SaleChecker._pick_in_stock_variant(
-            "M", l2s, stock, {"M"}, preferred_color="15",
-        )
-        assert result == ("15", "004", "RED", 5, "IN_STOCK", "COL15", "SMA004")
+        variant = pick_in_stock_variant("M", l2s, stock, preferred_color="15")
+        assert variant == self._variant("15", "RED", 5)
 
     def test_preferred_color_falls_back_when_oos(self):
         """If the preferred color is out of stock, fall back to highest quantity."""
@@ -424,10 +425,8 @@ class TestStockVerification:
             "A1": {"statusCode": "STOCK_OUT", "quantity": 0},
             "A2": {"statusCode": "IN_STOCK", "quantity": 50},
         }
-        result = SaleChecker._pick_in_stock_variant(
-            "M", l2s, stock, {"M"}, preferred_color="15",
-        )
-        assert result == ("64", "004", "BLUE", 50, "IN_STOCK", "COL64", "SMA004")
+        variant = pick_in_stock_variant("M", l2s, stock, preferred_color="15")
+        assert variant == self._variant("64", "BLUE", 50)
 
     @pytest.mark.asyncio
     async def test_verify_stock_drops_oos_sizes(self, sale_config: AppConfig):
@@ -491,42 +490,45 @@ class TestStockVerification:
         assert len(result) == 0
 
     @pytest.mark.asyncio
-    async def test_verify_stock_enriches_urls_for_unreliable_stock_api(self):
-        """Countries with stock_api='none' fetch L2 for URLs but skip stock."""
+    @pytest.mark.parametrize("country", ["ph/en", "th/en"])
+    async def test_former_v3_countries_use_real_stock(self, country: str):
+        """PH/TH now trust v5 stock: OOS sizes drop, URLs use display codes."""
         config = AppConfig.model_validate({
-            "uniqlo": {"country": "ph/en"},
+            "uniqlo": {"country": country},
             "filters": {"gender": ["men"], "min_sale_percentage": 40},
         })
-        assert config.capabilities.stock_api == "none"
-        assert config.capabilities.url_style == "code"
         checker = SaleChecker(config)
         item = sample_deal(
             product_id="E001", discount_percentage=60,
-            available_sizes=["M"], product_urls=["url_m"], price_group="00",
+            available_sizes=["M", "L"], product_urls=["url_m", "url_l"],
+            price_group="00",
         )
-        l2s = [_make_l2("M", "004", "RED", "15", "A1")]
+        l2s = [
+            _make_l2("M", "004", "RED", "15", "A1"),
+            _make_l2("L", "005", "RED", "15", "A2"),
+        ]
+        stock = {
+            "A1": {"statusCode": "STOCK_OUT", "quantity": 0},
+            "A2": {"statusCode": "IN_STOCK", "quantity": 7},
+        }
         with (
             patch.object(
                 checker._client, "fetch_product_l2s",
                 new_callable=AsyncMock, return_value=l2s,
-            ) as mock_l2,
+            ),
             patch.object(
                 checker._client, "fetch_variant_stock",
-                new_callable=AsyncMock,
-            ) as mock_stock,
+                new_callable=AsyncMock, return_value=stock,
+            ),
         ):
             result = await checker._verify_stock([item])
 
-        mock_l2.assert_awaited_once()
-        mock_stock.assert_not_awaited()
-        assert len(result) == 1
-        assert result[0].available_sizes == ["M"]
-        assert "colorCode=COL15" in result[0].product_urls[0]
-        assert "sizeCode=SMA004" in result[0].product_urls[0]
-        assert "/00?" not in result[0].product_urls[0]
-        assert result[0].color_names == ["RED"]
-        assert result[0].stock_quantities == [0]
-        assert result[0].stock_statuses == [""]
+        assert [deal.available_sizes for deal in result] == [["L"]]
+        assert result[0].product_urls == [
+            f"https://www.uniqlo.com/{country}/products/E001/00"
+            "?colorDisplayCode=15&sizeDisplayCode=005",
+        ]
+        assert result[0].stock_quantities == [7]
 
     @pytest.mark.asyncio
     async def test_verify_stock_drops_partial_oos(

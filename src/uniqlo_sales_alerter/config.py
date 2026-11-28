@@ -414,72 +414,93 @@ class QuietHoursConfig(BaseModel):
 # Country capabilities registry
 # ---------------------------------------------------------------------------
 
+ListingSource = Literal["v5_disc", "v5_ltd", "sale_paths"]
+
 
 @dataclass(frozen=True)
 class CountryCapabilities:
-    """Describes which API endpoints a country uses.
+    """Describes how the Uniqlo API behaves for one country.
 
-    ``listing_sources`` — which sale-product listing endpoints return data.
-    ``stock_api``       — ``"v5"`` (reliable v5 stock), or ``"none"``
-                          (v5 stock returns all-OOS; keep listing data).
-    ``is_limited``      — ``True`` when the API does not expose original
-                          prices (discount % unavailable).
-    ``url_style``       — ``"display_code"`` (default) uses query params
-                          ``colorDisplayCode``/``sizeDisplayCode`` with
-                          ``/{priceGroup}`` in the path.
-                          ``"code"`` uses ``colorCode``/``sizeCode`` (the
-                          full API ``code`` values like ``COL09``,
-                          ``SMA003``) without a price-group path segment.
+    ``listing_sources`` — the sale-listing queries that return data:
+    ``"v5_disc"`` (``flagCodes=discount``), ``"v5_ltd"``
+    (``flagCodes=limitedOffer``), and ``"sale_paths"`` (one query per
+    configured ``uniqlo.sale_paths`` category ID).
+
+    ``is_limited`` — ``True`` when the API hides original prices, so
+    discount percentages are unknown and deals show a generic "Sale"
+    label instead.
     """
-    listing_sources: tuple[str, ...] = ("v5_disc",)
-    stock_api: str = "v5"
-    is_limited: bool = False
-    url_style: str = "display_code"
 
+    listing_sources: tuple[ListingSource, ...] = ("v5_disc",)
+    is_limited: bool = False
+
+
+_DISCOUNT_ONLY = CountryCapabilities()
+_DISCOUNT_AND_LIMITED = CountryCapabilities(listing_sources=("v5_disc", "v5_ltd"))
+_LIMITED_PRICING = CountryCapabilities(
+    listing_sources=("v5_disc", "v5_ltd"), is_limited=True,
+)
 
 _COUNTRY_CAPABILITIES: dict[str, CountryCapabilities] = {
-    # Europe — v5 discount only, full pricing
-    "de": CountryCapabilities(),
-    "uk": CountryCapabilities(),
-    "fr": CountryCapabilities(),
-    "es": CountryCapabilities(),
-    "it": CountryCapabilities(),
-    "be": CountryCapabilities(),
-    "nl": CountryCapabilities(),
-    "dk": CountryCapabilities(),
-    "se": CountryCapabilities(),
-    # Asia-Pacific — v5, full pricing
-    "au": CountryCapabilities(),
-    "in": CountryCapabilities(),
-    "id": CountryCapabilities(listing_sources=("v5_disc", "v5_ltd")),
-    "vn": CountryCapabilities(listing_sources=("v5_disc", "v5_ltd")),
-    "my": CountryCapabilities(listing_sources=("v5_disc", "v5_ltd")),
-    # SEA v3 stores — stock API unreliable, storefront uses code-style URLs
-    "ph": CountryCapabilities(
-        listing_sources=("v3_disc", "v3_ltd"), stock_api="none",
-        url_style="code",
-    ),
-    "th": CountryCapabilities(
-        listing_sources=("v5_ltd", "v3_disc", "v3_ltd"), stock_api="none",
-        url_style="code",
-    ),
-    # Limited-support countries — no discount %
-    "us": CountryCapabilities(
-        listing_sources=("v5_disc", "v5_ltd"), is_limited=True,
-    ),
-    "ca": CountryCapabilities(
-        listing_sources=("v5_disc", "v5_ltd"), is_limited=True,
-    ),
-    "jp": CountryCapabilities(
-        listing_sources=("v5_disc", "v5_ltd"), is_limited=True,
-    ),
+    # Europe, Oceania, India — full pricing, discount flag only
+    "de": _DISCOUNT_ONLY,
+    "uk": _DISCOUNT_ONLY,
+    "fr": _DISCOUNT_ONLY,
+    "es": _DISCOUNT_ONLY,
+    "it": _DISCOUNT_ONLY,
+    "be": _DISCOUNT_ONLY,
+    "nl": _DISCOUNT_ONLY,
+    "dk": _DISCOUNT_ONLY,
+    "se": _DISCOUNT_ONLY,
+    "au": _DISCOUNT_ONLY,
+    "in": _DISCOUNT_ONLY,
+    # South-east Asia — full pricing, discount + limited-offer flags
+    "id": _DISCOUNT_AND_LIMITED,
+    "vn": _DISCOUNT_AND_LIMITED,
+    "my": _DISCOUNT_AND_LIMITED,
+    "ph": _DISCOUNT_AND_LIMITED,
+    "th": _DISCOUNT_AND_LIMITED,
+    # Limited support — original prices hidden, discount % unknown
+    "us": _LIMITED_PRICING,
+    "ca": _LIMITED_PRICING,
+    "jp": _LIMITED_PRICING,
     "kr": CountryCapabilities(is_limited=True),
-    "sg": CountryCapabilities(
-        listing_sources=("v5_disc", "sale_paths"), is_limited=True,
-    ),
+    "sg": CountryCapabilities(listing_sources=("v5_disc", "sale_paths"), is_limited=True),
 }
 
 _DEFAULT_CAPABILITIES = CountryCapabilities()
+
+#: Storefront paths (``country/language``) offered in the settings UI, in
+#: display order.  Every path's country code must exist in the registry above.
+SUPPORTED_COUNTRIES: dict[str, str] = {
+    "de/de": "Germany",
+    "uk/en": "United Kingdom",
+    "fr/fr": "France",
+    "es/es": "Spain",
+    "it/it": "Italy",
+    "be/fr": "Belgium — FR",
+    "be/nl": "Belgium — NL",
+    "nl/nl": "Netherlands",
+    "dk/en": "Denmark",
+    "se/en": "Sweden",
+    "au/en": "Australia",
+    "in/en": "India",
+    "id/en": "Indonesia",
+    "vn/vi": "Vietnam",
+    "ph/en": "Philippines",
+    "my/en": "Malaysia",
+    "th/en": "Thailand",
+    "us/en": "United States",
+    "ca/en": "Canada",
+    "jp/ja": "Japan",
+    "kr/ko": "South Korea",
+    "sg/en": "Singapore",
+}
+
+
+def capabilities_for(country_code: str) -> CountryCapabilities:
+    """Return the API capabilities for *country_code* (e.g. ``"de"``)."""
+    return _COUNTRY_CAPABILITIES.get(country_code, _DEFAULT_CAPABILITIES)
 
 
 class AppConfig(BaseModel):
@@ -510,10 +531,6 @@ class AppConfig(BaseModel):
     def base_url(self) -> str:
         return f"https://www.uniqlo.com/{self.country_code}/api/commerce/v5/{self.lang_code}/products"
 
-    @property
-    def base_url_v3(self) -> str:
-        return f"https://www.uniqlo.com/{self.country_code}/api/commerce/v3/{self.lang_code}/products"
-
     _CLIENT_ID_COUNTRY_OVERRIDES: dict[str, str] = {"uk": "gb"}
 
     @property
@@ -528,9 +545,7 @@ class AppConfig(BaseModel):
     @property
     def capabilities(self) -> CountryCapabilities:
         """API capabilities for the configured country."""
-        return _COUNTRY_CAPABILITIES.get(
-            self.country_code, _DEFAULT_CAPABILITIES,
-        )
+        return capabilities_for(self.country_code)
 
     @property
     def full_server_url(self) -> str:
