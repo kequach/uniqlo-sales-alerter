@@ -95,6 +95,10 @@ class UniqloClient:
             "x-fr-clientid": config.client_id,
         }
         self._client: curl_requests.AsyncSession | None = None
+        #: Listing pages that could not be fetched, since the client was created.
+        #: A check compares it before and after its fetches to tell whether the
+        #: products it saw are the complete listing.
+        self.failed_listing_pages = 0
 
     async def _ensure_client(self) -> curl_requests.AsyncSession:
         if self._client is None:
@@ -322,8 +326,10 @@ class UniqloClient:
             data = resp.json()
             if data.get("status") != "ok":
                 logger.error("API returned non-ok status: %s", data)
+                self.failed_listing_pages += 1
                 return None
             return UniqloApiResponse.model_validate(data)
         except (CurlRequestException, ValueError) as exc:
             logger.error("Failed to fetch page at offset %d: %s", offset, exc)
+            self.failed_listing_pages += 1
             return None

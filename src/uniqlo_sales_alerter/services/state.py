@@ -248,6 +248,30 @@ class SeenVariantStore:
     # Per-item keys
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def linked_colors(snapshot: StateSnapshot) -> dict[str, dict[str, str]]:
+        """``{PRODUCT_ID: {size code: colour code}}`` of the variants recorded in stock.
+
+        Those are the colours the previous checks linked for each size, which
+        stock verification keeps linking while they stay in stock.  When
+        several colours of a size are recorded in stock, the most recently
+        seen one wins.
+        """
+        latest: dict[tuple[str, str], tuple[str, str]] = {}
+        for key, bucket in snapshot.stock_buckets.items():
+            parts = key.split(":")
+            if bucket == STOCK_OOS or len(parts) != 3:
+                continue
+            product_id, color, size = parts
+            seen_at = snapshot.last_seen.get(key, "")
+            variant = (product_id.upper(), size)
+            if variant not in latest or seen_at > latest[variant][0]:
+                latest[variant] = (seen_at, color)
+        linked: dict[str, dict[str, str]] = defaultdict(dict)
+        for (product_id, size), (_, color) in latest.items():
+            linked[product_id][size] = color
+        return dict(linked)
+
     def current_variant_keys(self, item: SaleItem) -> set[str]:
         """Extract ``product_id:color:size:discount`` keys from *item*.
 
@@ -360,6 +384,7 @@ class SeenVariantStore:
         items: list[SaleItem],
         *,
         now: datetime | None = None,
+        complete: bool = True,
     ) -> StateSnapshot:
         """Return the snapshot to persist after a check that observed *items*.
 
@@ -368,7 +393,9 @@ class SeenVariantStore:
         known, its current bucket — unknown stock keeps the recorded bucket
         so a failed stock lookup can't fake a restock later.  Previously
         tracked variants that were not observed are marked ``oos`` once,
-        which lets a later reappearance count as RESTOCKED.
+        which lets a later reappearance count as RESTOCKED — unless the
+        check was not *complete* (a listing page failed), in which case
+        they keep their last known stock.
         """
         now_iso = (now or datetime.now(UTC)).isoformat()
         variants = set(previous.variants)
@@ -386,9 +413,10 @@ class SeenVariantStore:
                 if bucket is not None:
                     buckets[key] = bucket
 
-        for key, bucket in previous.stock_buckets.items():
-            if key not in observed and bucket != STOCK_OOS:
-                buckets[key] = STOCK_OOS
-                last_seen[key] = now_iso
+        if complete:
+            for key, bucket in previous.stock_buckets.items():
+                if key not in observed and bucket != STOCK_OOS:
+                    buckets[key] = STOCK_OOS
+                    last_seen[key] = now_iso
 
         return StateSnapshot(variants=variants, stock_buckets=buckets, last_seen=last_seen)

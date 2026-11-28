@@ -385,6 +385,8 @@ Outside the catch-up batch, a deal is sent when at least one of its variants car
 
 Each variant is remembered as `product_id:color:size:discount%`, plus its last stock level (`in` / `low` / `oos`) and when it was last seen. Unknown-discount countries (US, CA, JP, KR, SG) use the literal `sale` instead of the percentage.
 
+Each size of a deal links to one colour: the colour you watch, if any; otherwise the colour the previous check linked, as long as it is in stock and not running low; otherwise the colour with the most units. A size therefore doesn't switch colours, and get tagged `NEW VARIANT`, just because another colour has a few more units.
+
 #### Trigger matrix
 
 | Event | Notification with the default `alert_reasons`? |
@@ -395,6 +397,7 @@ Each variant is remembered as `product_id:color:size:discount%`, plus its last s
 | Discount decreases | Only if `price_rise` is enabled |
 | A size, or the whole product, sells out or leaves the results | Silent |
 | A sold-out or vanished variant comes back | Only if `restocked` is enabled |
+| A listing page or a stock lookup fails | Silent; the affected variants keep their last known stock, so they don't come back as `RESTOCKED` |
 | A low-stock variant climbs above the threshold | Only if `restocked` is enabled |
 | Stock changes but stays above the threshold, or drops to low stock | Never |
 | A variant is at or below the threshold while `suppress_low_stock_alerts` is on | Deferred until it climbs above the threshold |

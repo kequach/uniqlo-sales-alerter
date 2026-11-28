@@ -29,7 +29,7 @@ from uniqlo_sales_alerter.services.state import (
     StateFileError,
     StateSnapshot,
 )
-from uniqlo_sales_alerter.services.stock import StockVerifier
+from uniqlo_sales_alerter.services.stock import LinkedColors, StockVerifier
 
 if TYPE_CHECKING:
     from uniqlo_sales_alerter.config import AppConfig, WatchedVariant
@@ -166,12 +166,22 @@ class SaleChecker:
 
     async def check(self) -> SaleCheckResult:
         """Run a full sale check: fetch, filter, verify stock, detect changes."""
+        failed_pages_before = self._client.failed_listing_pages
         sale_products = await self._client.fetch_sale_products()
         sale_pids = {product.product_id.upper() for product in sale_products}
         all_products = await self._include_watched_products(sale_products, sale_pids)
-        matching = await self._verify_stock(self._apply_filters(all_products, sale_pids))
+        failed_pages = self._client.failed_listing_pages - failed_pages_before
+        if failed_pages:
+            logger.warning(
+                "%d listing page(s) could not be fetched — variants missing from "
+                "this check keep their last known stock", failed_pages,
+            )
 
         previous = self._load_state()
+        matching = await self._verify_stock(
+            self._apply_filters(all_products, sale_pids),
+            linked_colors=self._state.linked_colors(previous),
+        )
         classified = self._state.classify_items(matching, previous)
         for item, (changes, previous_discount) in zip(matching, classified):
             item.variant_changes = changes
@@ -183,7 +193,7 @@ class SaleChecker:
             matching_deals=matching,
             new_deals=self._deals_to_report(matching),
         )
-        self._save_state(self._state.advance(previous, matching))
+        self._save_state(self._state.advance(previous, matching, complete=not failed_pages))
         self.memory.first_check_pending = False
         self.last_result = result
         return result
@@ -260,9 +270,14 @@ class SaleChecker:
             sale_product_ids=sale_product_ids,
         )
 
-    async def _verify_stock(self, items: list[SaleItem]) -> list[SaleItem]:
+    async def _verify_stock(
+        self,
+        items: list[SaleItem],
+        *,
+        linked_colors: LinkedColors | None = None,
+    ) -> list[SaleItem]:
         """Delegate to :meth:`StockVerifier.verify`."""
-        return await self._stock_verifier.verify(items)
+        return await self._stock_verifier.verify(items, linked_colors=linked_colors)
 
     async def _include_watched_products(
         self, sale_products: list[UniqloProduct], sale_pids: set[str],

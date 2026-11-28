@@ -70,7 +70,7 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
         await handles.release_fetch.wait()
         return [product]
 
-    async def passthrough(self: StockVerifier, items: list[SaleItem]) -> list[SaleItem]:
+    async def passthrough(self: StockVerifier, items: list[SaleItem], **_: Any) -> list[SaleItem]:
         return items
 
     async def record(self: NotificationDispatcher, deals: list[SaleItem]) -> None:

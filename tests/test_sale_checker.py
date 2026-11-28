@@ -14,6 +14,7 @@ from uniqlo_sales_alerter.config import AppConfig
 from uniqlo_sales_alerter.models.products import (
     ChangeReason,
     SaleCheckResult,
+    SaleItem,
     StockVariant,
     UniqloProduct,
     stock_bucket,
@@ -411,31 +412,37 @@ class TestStockVerification:
         variant = pick_in_stock_variant("ONE SIZE", l2s, stock)
         assert variant is not None and variant.color_name == "RED"
 
-    def test_preferred_color_wins_over_higher_quantity(self):
-        """When a watched URL specifies a color, it is preferred if in stock."""
+    @pytest.mark.parametrize("watched,linked,quantities,expected", [
+        pytest.param(["15"], None, (5, 50), "15", id="watched_wins_over_more_units"),
+        pytest.param(["15"], None, (0, 50), "64", id="watched_sold_out_falls_back"),
+        pytest.param(["64"], "15", (50, 1), "64", id="watched_wins_over_linked"),
+        pytest.param([], "15", (5, 50), "15", id="linked_kept_over_more_units"),
+        pytest.param([], "15", (2, 50), "64", id="linked_yields_when_running_low"),
+        pytest.param([], "15", (2, 3), "15", id="linked_kept_when_all_run_low"),
+        pytest.param([], "15", (0, 50), "64", id="linked_sold_out"),
+        pytest.param([], None, (5, 50), "64", id="no_preference_most_units"),
+    ])
+    def test_colour_preferences(
+        self,
+        watched: list[str],
+        linked: str | None,
+        quantities: tuple[int, int],
+        expected: str,
+    ):
+        """Watched colours win outright; the linked colour stays while it isn't low."""
         l2s = [
             _make_l2("M", "004", "RED", "15", "A1"),
             _make_l2("M", "004", "BLUE", "64", "A2"),
         ]
         stock = {
-            "A1": {"statusCode": "IN_STOCK", "quantity": 5},
-            "A2": {"statusCode": "IN_STOCK", "quantity": 50},
+            l2_id: {"statusCode": "IN_STOCK" if qty else "STOCK_OUT", "quantity": qty}
+            for l2_id, qty in zip(("A1", "A2"), quantities, strict=True)
         }
-        variant = pick_in_stock_variant("M", l2s, stock, preferred_color="15")
-        assert variant == self._variant("15", "RED", 5)
-
-    def test_preferred_color_falls_back_when_oos(self):
-        """If the preferred color is out of stock, fall back to highest quantity."""
-        l2s = [
-            _make_l2("M", "004", "RED", "15", "A1"),
-            _make_l2("M", "004", "BLUE", "64", "A2"),
-        ]
-        stock = {
-            "A1": {"statusCode": "STOCK_OUT", "quantity": 0},
-            "A2": {"statusCode": "IN_STOCK", "quantity": 50},
-        }
-        variant = pick_in_stock_variant("M", l2s, stock, preferred_color="15")
-        assert variant == self._variant("64", "BLUE", 50)
+        variant = pick_in_stock_variant(
+            "M", l2s, stock,
+            watched_colors=watched, linked_color=linked, low_stock_threshold=3,
+        )
+        assert variant is not None and variant.color_display_code == expected
 
     @pytest.mark.asyncio
     async def test_verify_stock_drops_oos_sizes(self, sale_config: AppConfig):
@@ -624,6 +631,90 @@ class TestStockVerification:
             result = await checker._verify_stock([item])
 
         assert result == [item]
+
+
+class TestLinkedColour:
+    """A size keeps linking the same colour while it stays in stock."""
+
+    _L2S = (
+        _make_l2("M", "004", "RED", "15", "A1"),
+        _make_l2("M", "004", "BLUE", "64", "A2"),
+    )
+
+    @staticmethod
+    def _stock(red: int, blue: int) -> dict[str, dict[str, object]]:
+        return {
+            l2_id: {"statusCode": "IN_STOCK" if qty else "STOCK_OUT", "quantity": qty}
+            for l2_id, qty in (("A1", red), ("A2", blue))
+        }
+
+    async def _check(self, checker: SaleChecker, *, red: int, blue: int) -> SaleItem:
+        with (
+            patch.object(
+                checker._client, "fetch_sale_products",
+                new_callable=AsyncMock, return_value=[_product(_raw("E001", sizes=["M"]))],
+            ),
+            patch.object(
+                checker._client, "fetch_product_l2s",
+                new_callable=AsyncMock, return_value=list(self._L2S),
+            ),
+            patch.object(
+                checker._client, "fetch_variant_stock",
+                new_callable=AsyncMock, return_value=self._stock(red, blue),
+            ),
+            noop_watched_fetch(checker),
+        ):
+            result = await checker.check()
+        [deal] = result.matching_deals
+        return deal
+
+    @pytest.mark.asyncio
+    async def test_more_units_of_another_colour_do_not_move_the_link(
+        self, sale_config: AppConfig, tmp_path: Path,
+    ):
+        """Without stickiness, BLUE would take over and be tagged NEW VARIANT."""
+        checker = SaleChecker(sale_config, state_file=tmp_path / "state.json")
+        first = await self._check(checker, red=10, blue=9)
+        second = await self._check(checker, red=8, blue=9)
+
+        assert first.color_names == second.color_names == ["RED"]
+        assert second.variant_changes == [[]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("red", [
+        pytest.param(0, id="linked_sold_out"),
+        pytest.param(2, id="linked_running_low"),
+    ])
+    async def test_link_moves_when_the_linked_colour_sells_out_or_runs_low(
+        self, sale_config: AppConfig, tmp_path: Path, red: int,
+    ):
+        checker = SaleChecker(sale_config, state_file=tmp_path / "state.json")
+        await self._check(checker, red=10, blue=9)
+        second = await self._check(checker, red=red, blue=9)
+
+        assert second.color_names == ["BLUE"]
+        assert ChangeReason.NEW_VARIANT in second.variant_changes[0]
+
+    def test_linked_colours_come_from_the_variants_recorded_in_stock(self):
+        snapshot = StateSnapshot(
+            stock_buckets={
+                "E001:15:004": "in",
+                "E001:64:004": "oos",
+                "e002:09:003": "low",
+                "E003:01:002": "in",
+                "E003:02:002": "in",
+                "malformed": "in",
+            },
+            last_seen={
+                "E003:01:002": "2026-11-01T00:00:00+00:00",
+                "E003:02:002": "2026-11-02T00:00:00+00:00",
+            },
+        )
+        assert SeenVariantStore.linked_colors(snapshot) == {
+            "E001": {"004": "15"},
+            "E002": {"003": "09"},
+            "E003": {"002": "02"},
+        }
 
 
 class TestSaleCheckerCheck:
@@ -991,7 +1082,7 @@ class TestSuppressLowStockReAlert:
         state_file = tmp_path / ".seen_variants.json"
         checker = SaleChecker(sale_config, state_file=state_file)
 
-        async def fake_verify(_items):
+        async def fake_verify(_items, **_):
             return [self._low_item()]
 
         with (
@@ -1039,7 +1130,7 @@ class TestSuppressLowStockReAlert:
                 stock_statuses=["IN_STOCK", "LOW_STOCK"],
             )
 
-        async def fake_verify(_items):
+        async def fake_verify(_items, **_):
             return [_mixed()]
 
         with (
@@ -1106,7 +1197,7 @@ class TestSuppressLowStockReAlert:
                 stock_statuses=["LOW_STOCK"],
             )
 
-        async def fake_verify(_items):
+        async def fake_verify(_items, **_):
             return [_in_stock(), _low_only()]
 
         with (
@@ -1663,6 +1754,30 @@ class TestChangeClassification:
         result = await self._run(cfg, self._item(discount=40), state)
         assert len(result.new_deals) == 1
         assert ChangeReason.RESTOCKED in result.new_deals[0].variant_changes[0]
+
+    @pytest.mark.asyncio
+    async def test_failed_listing_page_does_not_fake_a_restock(self, tmp_path: Path):
+        """A variant missing only because its listing page failed keeps its stock level."""
+        state = tmp_path / "s.json"
+        cfg = self._cfg(alert_reasons=["new", "new_variant", "restocked", "price_drop"])
+        await self._run(cfg, self._item(discount=40), state)
+        checker = SaleChecker(cfg, state_file=state)
+
+        async def failed_listing() -> list[UniqloProduct]:
+            checker._client.failed_listing_pages += 1
+            return []
+
+        with (
+            patch.object(checker, "_apply_filters", return_value=[]),
+            patch.object(checker._client, "fetch_sale_products", side_effect=failed_listing),
+            noop_verify(checker),
+            noop_watched_fetch(checker),
+        ):
+            await checker.check()
+
+        result = await self._run(cfg, self._item(discount=40), state)
+        assert result.new_deals == []
+        assert result.matching_deals[0].variant_changes == [[]]
 
     @pytest.mark.asyncio
     async def test_low_to_healthy_transition_is_restocked(self, tmp_path: Path):

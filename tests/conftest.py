@@ -68,7 +68,7 @@ def noop_verify(checker: SaleChecker):
     return patch.object(
         checker, "_verify_stock",
         new_callable=AsyncMock,
-        side_effect=lambda items: items,
+        side_effect=lambda items, **_: items,
     )
 
 

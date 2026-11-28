@@ -49,6 +49,7 @@ class TestFetchSaleProducts:
         assert len(result) == 3
         assert result[0].product_id == "E000000-000"
         assert route.call_count == 1, "de/de only queries the discount flag"
+        assert client.failed_listing_pages == 0
 
     @pytest.mark.asyncio
     @curl_mock
@@ -286,6 +287,7 @@ class TestErrorHandling:
 
         result = await client.fetch_sale_products()
         assert result == []
+        assert client.failed_listing_pages == 1
 
     @pytest.mark.asyncio
     @curl_mock
@@ -298,6 +300,7 @@ class TestErrorHandling:
             result = await client.fetch_sale_products()
         assert result == []
         assert route.call_count == 3, "a 5xx page is retried MAX_RETRIES times"
+        assert client.failed_listing_pages == 1, "counted once, after the retries"
 
     @pytest.mark.asyncio
     @curl_mock

@@ -41,7 +41,11 @@ apply to the whole repository.
 - `has_known_discount` is based on whether the item came from the sale feed,
   not on the `promo` field alone.
 - Every country uses the v5 stock API. Items whose stock can't be fetched are
-  kept with their listing data and keep their last known stock level.
+  kept with their listing data and keep their last known stock level; so do
+  variants missing from a check because a listing page failed.
+- Each size links to one colour (`pick_in_stock_variant`): a watched colour,
+  else the colour the previous check linked while it is in stock and not low
+  (`SeenVariantStore.linked_colors`), else the colour with the most units.
 - Product URLs are always `/{priceGroup}?colorDisplayCode=…&sizeDisplayCode=…`;
   build them with `build_product_url`. Legacy `colorCode`/`sizeCode` URLs are
   still parsed for existing configs.
