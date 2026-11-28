@@ -16,6 +16,7 @@ from uniqlo_sales_alerter.config import (
     AppConfig,
     ListingSource,
     QuietHoursConfig,
+    SizeFilters,
     WatchedVariant,
     _coerce,
     _config_from_env,
@@ -30,6 +31,11 @@ _WATCH_URL = (
     "https://www.uniqlo.com/de/de/products/E483045-000/00"
     "?colorDisplayCode=70&sizeDisplayCode=003"
 )
+_SHIPPED_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
+
+
+def _comment_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.lstrip().startswith("#")]
 
 
 class TestAppConfig:
@@ -396,6 +402,13 @@ class TestWatchedAndIgnoredEntries:
         assert [variant.id for variant in cfg.filters.watched_variants] == ["E483045-000"]
         assert "watched_urls" not in cfg.model_dump()["filters"]
 
+    def test_legacy_watched_urls_skip_variants_already_watched(self):
+        cfg = AppConfig.model_validate({"filters": {
+            "watched_variants": [{"url": _WATCH_URL}],
+            "watched_urls": [_WATCH_URL, _WATCH_URL],
+        }})
+        assert len(cfg.filters.watched_variants) == 1
+
     def test_ignored_product_id_shorthand(self):
         cfg = AppConfig.model_validate({"filters": {"ignored_products": ["E100000-000"]}})
         assert cfg.filters.ignored_products[0].id == "E100000-000"
@@ -523,6 +536,118 @@ class TestSaveConfig:
         path = tmp_path / "config.yaml"
         save_config(AppConfig.model_validate({"filters": {"watched_urls": [_WATCH_URL]}}), path)
         assert "watched_urls" not in path.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("before,after", [
+        pytest.param("", "\n  # Keywords comment\n  ignored_keywords: []\n", id="first_key"),
+        pytest.param(
+            "  gender:\n  - men\n", "\n  # Keywords comment\n  ignored_keywords: []\n",
+            id="middle_key",
+        ),
+        pytest.param("  gender:\n  - men\n", "", id="last_key"),
+    ])
+    def test_legacy_watched_urls_key_is_migrated_once(
+        self, tmp_path: Path, before: str, after: str,
+    ):
+        """The legacy key leaves the file on the first save, so an unwatch sticks."""
+        path = tmp_path / "config.yaml"
+        text = (
+            f"filters:\n{before}  watched_urls:\n  - {_WATCH_URL}\n{after}"
+            "\n# Server comment\nserver_url: ''\n"
+        )
+        path.write_text(text, encoding="utf-8")
+
+        save_config(load_config(path, apply_env_overrides=False), path)  # as on startup
+        saved = path.read_text(encoding="utf-8")
+        assert "watched_urls" not in saved
+        assert ("# Keywords comment" in saved) == ("# Keywords comment" in text)
+        assert "# Server comment\nserver_url:" in saved
+
+        cfg = load_config(path, apply_env_overrides=False)
+        assert [variant.id for variant in cfg.filters.watched_variants] == ["E483045-000"]
+        cfg.filters.watched_variants = []  # Unwatch
+        save_config(cfg, path)
+        assert load_config(path, apply_env_overrides=False).filters.watched_variants == []
+
+    def test_env_watched_urls_are_not_duplicated_on_restart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """``FILTER_WATCHED_URLS`` is applied (and saved) on every start."""
+        monkeypatch.setenv("FILTER_WATCHED_URLS", _WATCH_URL)
+        path = tmp_path / "config.yaml"
+        for _restart in range(3):
+            save_config(load_config(path), path)
+        assert [variant.id for variant in load_config(path).filters.watched_variants] == [
+            "E483045-000",
+        ]
+
+    @pytest.mark.parametrize(
+        "emptied", ["watched_variants", "ignored_keywords", "ignored_products"],
+    )
+    def test_emptying_a_list_keeps_the_comments_below_it(self, tmp_path: Path, emptied: str):
+        """E.g. unwatching the last variant must not delete the next section's comments."""
+        path = tmp_path / "config.yaml"
+        path.write_text(textwrap.dedent("""\
+            filters:
+              watched_variants:
+              - id: E100000-000
+                color: '09'
+                size: '003'
+
+              # Keywords comment
+              ignored_keywords:
+              - oxford
+              # Ignored comment
+              ignored_products:
+              - id: E200000-000
+
+            # Server comment
+            server_url: ""
+        """), encoding="utf-8")
+
+        cfg = load_config(path, apply_env_overrides=False)
+        setattr(cfg.filters, emptied, [])
+        save_config(cfg, path)
+
+        text = path.read_text(encoding="utf-8")
+        assert f"{emptied}: []" in text
+        assert "# Keywords comment\n  ignored_keywords:" in text
+        assert "# Ignored comment\n  ignored_products:" in text
+        assert "# Server comment\nserver_url:" in text
+
+    def test_keys_added_on_save_stay_above_the_next_sections_comments(self, tmp_path: Path):
+        """A minimal config gains the missing keys without misplacing any comment."""
+        path = tmp_path / "config.yaml"
+        path.write_text(textwrap.dedent("""\
+            uniqlo:
+              country: de/de  # Germany
+
+            # Notification settings
+            notifications:
+              notify_on: new_deals
+        """), encoding="utf-8")
+
+        save_config(load_config(path, apply_env_overrides=False), path)
+
+        text = path.read_text(encoding="utf-8")
+        assert "country: de/de  # Germany\n" in text
+        assert "  sale_paths: []\n\n# Notification settings\nnotifications:\n" in text
+
+    def test_shipped_config_keeps_every_comment(self, tmp_path: Path):
+        """Saving the example config changes nothing; emptying its lists keeps every comment."""
+        path = tmp_path / "config.yaml"
+        original = _SHIPPED_CONFIG.read_text(encoding="utf-8")
+        path.write_text(original, encoding="utf-8")
+
+        save_config(load_config(path, apply_env_overrides=False), path)
+        assert path.read_text(encoding="utf-8") == original
+
+        cfg = load_config(path, apply_env_overrides=False)
+        for name in ("watched_variants", "ignored_products", "ignored_keywords", "gender"):
+            setattr(cfg.filters, name, [])
+        cfg.filters.sizes = SizeFilters()
+        cfg.notifications.alert_reasons = []
+        save_config(cfg, path)
+        assert _comment_lines(path.read_text(encoding="utf-8")) == _comment_lines(original)
 
     def test_env_placeholders_survive_a_save(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

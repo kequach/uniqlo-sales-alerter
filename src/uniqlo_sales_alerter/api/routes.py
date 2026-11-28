@@ -293,9 +293,9 @@ async def action_unwatch(
     pid_upper = product_id.upper()
 
     def matches(wv: WatchedVariant) -> bool:
-        if wv.id.upper() != pid_upper:
-            return False
-        return not (color or size) or (wv.color == color and wv.size == size)
+        if color or size:
+            return wv.key == (pid_upper, color, size)
+        return wv.id.upper() == pid_upper
 
     if not any(matches(wv) for wv in runtime.config.filters.watched_variants):
         return _action_page(
@@ -328,13 +328,10 @@ async def action_watch(
     """Add a variant — the colour and size encoded in *url* — to the watch list."""
     fields = parse_uniqlo_url(url)
     color, size = fields["color"], fields["size"]
-    pid_upper = product_id.upper()
+    variant_key = (product_id.upper(), color, size)
 
     def is_watched(config: AppConfig) -> bool:
-        return any(
-            wv.id.upper() == pid_upper and wv.color == color and wv.size == size
-            for wv in config.filters.watched_variants
-        )
+        return any(wv.key == variant_key for wv in config.filters.watched_variants)
 
     if is_watched(runtime.config):
         return _action_page(

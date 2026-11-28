@@ -11,6 +11,7 @@ overrides on top of a YAML file when both are present.
 
 from __future__ import annotations
 
+import copy
 import io
 import logging
 import os
@@ -25,6 +26,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.tokens import CommentToken
 
 from uniqlo_sales_alerter.models.products import DEFAULT_PRICE_GROUP, parse_variant_codes
 
@@ -280,6 +282,11 @@ class WatchedVariant(BaseModel):
             self.size = self.size or fields["size"]
         return self
 
+    @property
+    def key(self) -> tuple[str, str, str]:
+        """``(PRODUCT_ID, color, size)``: entries with equal keys watch the same variant."""
+        return self.id.upper(), self.color, self.size
+
 
 class IgnoredProduct(BaseModel):
     """A product to suppress from all results (any colour/size)."""
@@ -325,11 +332,17 @@ class FilterConfig(BaseModel):
 
     @model_validator(mode="after")
     def _migrate_watched_urls(self) -> FilterConfig:
-        """Auto-migrate legacy ``watched_urls`` to ``watched_variants``."""
+        """Move legacy ``watched_urls`` into ``watched_variants``.
+
+        Variants that are already watched are skipped: ``FILTER_WATCHED_URLS``
+        delivers the same URLs again on every start.
+        """
+        known = {wv.key for wv in self.watched_variants}
         for url in self.watched_urls:
-            fields = parse_uniqlo_url(url)
-            if fields["id"]:
-                self.watched_variants.append(WatchedVariant(url=url, **fields))
+            variant = WatchedVariant(url=url)
+            if variant.id and variant.key not in known:
+                self.watched_variants.append(variant)
+                known.add(variant.key)
         self.watched_urls = []
         return self
 
@@ -583,64 +596,131 @@ class AppConfig(BaseModel):
 # ---------------------------------------------------------------------------
 # YAML persistence
 # ---------------------------------------------------------------------------
+#
+# ruamel.yaml keeps the comment lines that *follow* a value inside the
+# innermost entry of its last line: slot 0 of a sequence item's comment entry
+# or slot 2 of a mapping key's entry, together with that line's end-of-line
+# comment.  Before a collection is replaced or removed, or keys are appended
+# after it, those lines are detached and re-attached to whatever now ends
+# that spot of the document; end-of-line comments stay where they are.
+
+_SEQ_ITEM_TAIL = 0
+_MAP_VALUE_TAIL = 2
+
+#: Keys that older versions used.  Their values are migrated when the config
+#: is loaded, so the keys are dropped from the file on save; otherwise the old
+#: value would be migrated again on every load, undoing later edits.
+_LEGACY_KEYS: tuple[tuple[str, ...], ...] = (("filters", "watched_urls"),)
 
 
-def _transplant_seq_comments(
-    old_seq: CommentedSeq,
-    new_seq: CommentedSeq,
+def _tail_slot(container: CommentedMap | CommentedSeq) -> int:
+    return _SEQ_ITEM_TAIL if isinstance(container, CommentedSeq) else _MAP_VALUE_TAIL
+
+
+def _take_tail_comment(container: CommentedMap | CommentedSeq, key: Any) -> CommentToken | None:
+    """Detach the comment lines below ``container[key]``, keeping its end-of-line comment."""
+    value = container[key]
+    if isinstance(value, CommentedMap | CommentedSeq) and value:
+        last = next(reversed(value)) if isinstance(value, CommentedMap) else len(value) - 1
+        return _take_tail_comment(value, last)
+    entry = container.ca.items.get(key)
+    slot = _tail_slot(container)
+    if not entry or len(entry) <= slot or entry[slot] is None:
+        return None
+    token = entry[slot]
+    if token.value.startswith("\n"):
+        entry[slot] = None
+        return token
+    end_of_line, _, below = token.value.partition("\n")
+    if not below:
+        return None
+    tail = copy.copy(token)
+    tail.value = "\n" + below
+    token.value = end_of_line + "\n"
+    return tail
+
+
+def _put_tail_comment(
+    container: CommentedMap | CommentedSeq, key: Any, token: CommentToken,
 ) -> None:
-    """Transfer trailing/between-key comments from *old_seq* to *new_seq*.
+    """Attach *token* below ``container[key]`` (the inverse of :func:`_take_tail_comment`)."""
+    value = container[key]
+    if isinstance(value, dict) and value:
+        if not isinstance(value, CommentedMap):
+            value = container[key] = CommentedMap(value)
+        _put_tail_comment(value, next(reversed(value)), token)
+        return
+    if isinstance(value, list) and value:
+        if not isinstance(value, CommentedSeq):
+            value = container[key] = CommentedSeq(value)
+        _put_tail_comment(value, len(value) - 1, token)
+        return
+    entry = container.ca.items.setdefault(key, [None, None, None, None])
+    slot = _tail_slot(container)
+    while len(entry) <= slot:
+        entry.append(None)
+    if entry[slot] is None:
+        entry[slot] = token
+    else:
+        # The token's leading newline ends the line it followed; the existing
+        # comment already ends with one.
+        entry[slot].value += token.value.removeprefix("\n")
 
-    ruamel.yaml can store such comments in two places depending on whether
-    the sequence contains scalars or mappings:
 
-    **Scalar sequences** — comments after the last item are stored in
-    ``seq.ca.items[last_index]`` (a per-item comment tuple on the seq).
+def _replace_list(target: CommentedMap, key: Any, values: list[Any]) -> None:
+    """Set ``target[key]`` to *values*, keeping the comments around the old list.
 
-    **Mapping sequences** — comments after the last item are stored as a
-    post-comment (slot 2) on the last ``CommentedMap`` item's last key.
+    The comment above the first item and end-of-line comments (by position)
+    carry over; the lines below the list move below the new one, or below
+    ``key: []`` when it is now empty.
     """
-    if not old_seq or not new_seq:
-        return
+    new_seq = CommentedSeq(values)
+    tail = None
+    if key in target:
+        old = target[key]
+        tail = _take_tail_comment(target, key)
+        if isinstance(old, CommentedSeq):
+            if old.ca.comment:
+                new_seq.ca.comment = old.ca.comment
+            for index, entry in old.ca.items.items():
+                if index < len(new_seq):
+                    new_seq.ca.items[index] = entry
+    target[key] = new_seq
+    if tail is not None:
+        _put_tail_comment(target, key, tail)
 
-    last_old_idx = len(old_seq) - 1
-    last_new_idx = len(new_seq) - 1
 
-    if old_seq.ca.comment:
-        new_seq.ca.comment = old_seq.ca.comment
+def _legacy_entries(document: CommentedMap) -> list[tuple[CommentedMap, str]]:
+    """``(mapping, key)`` for every :data:`_LEGACY_KEYS` entry present in *document*."""
+    found = []
+    for *parents, key in _LEGACY_KEYS:
+        node: Any = document
+        for parent in parents:
+            node = node.get(parent) if isinstance(node, dict) else None
+        if isinstance(node, CommentedMap) and key in node:
+            found.append((node, key))
+    return found
 
-    # Per-item comments on the seq itself (scalar sequences)
-    if old_seq.ca.items:
-        for idx, entry in old_seq.ca.items.items():
-            target_idx = last_new_idx if idx == last_old_idx else idx
-            if 0 <= target_idx < len(new_seq):
-                new_seq.ca.items[target_idx] = entry
 
-    # Post-comment on last CommentedMap item's last key (mapping sequences)
-    last_old_item = old_seq[-1]
-    if not isinstance(last_old_item, CommentedMap) or not last_old_item.ca.items:
-        return
+def _drop_legacy_keys(document: CommentedMap, yaml_writer: YAML) -> CommentedMap:
+    """Return *document* without its :data:`_LEGACY_KEYS`, keeping every comment.
 
-    for key in reversed(list(last_old_item.keys())):
-        entry = last_old_item.ca.items.get(key)
-        if not entry or len(entry) <= 2 or entry[2] is None:
-            continue
-
-        last_new_item = new_seq[-1]
-        if isinstance(last_new_item, dict) and not isinstance(last_new_item, CommentedMap):
-            new_seq[-1] = CommentedMap(last_new_item)
-            last_new_item = new_seq[-1]
-
-        if isinstance(last_new_item, CommentedMap) and last_new_item:
-            tgt = key if key in last_new_item else list(last_new_item.keys())[-1]
-            ca_entry = list(
-                last_new_item.ca.items.get(tgt, [None, None, None, None]),
-            )
-            while len(ca_entry) < 3:
-                ca_entry.append(None)
-            ca_entry[2] = entry[2]
-            last_new_item.ca.items[tgt] = ca_entry
-        break
+    Each legacy value is emptied first, which moves the comment lines below
+    it after ``key: []``.  Re-parsing then attaches them to the following
+    key, so deleting the legacy key no longer takes them along.
+    """
+    legacy = _legacy_entries(document)
+    if not legacy:
+        return document
+    for mapping, key in legacy:
+        _replace_list(mapping, key, [])
+    buffer = io.StringIO()
+    yaml_writer.dump(document, buffer)
+    document = yaml_writer.load(buffer.getvalue())
+    for mapping, key in _legacy_entries(document):
+        del mapping[key]
+        mapping.ca.items.pop(key, None)
+    return document
 
 
 def _placeholder_matches(current: object, value: object) -> bool:
@@ -656,27 +736,35 @@ def _placeholder_matches(current: object, value: object) -> bool:
         return False
 
 
-def _deep_update_yaml(target: dict[str, Any], source: dict[str, Any]) -> None:
+def _deep_update_yaml(target: CommentedMap, source: dict[str, Any]) -> None:
     """Recursively merge *source* into the loaded YAML *target*, preserving comments.
 
-    Lists are replaced wholesale, with the comments ruamel.yaml attaches to
-    a block sequence's tail transplanted onto the replacement (see
-    :func:`_transplant_seq_comments`).  Scalars written as ``${VAR}``
-    placeholders are kept whenever the placeholder still resolves to the
-    value being saved, so env-supplied secrets are never written back in
-    plain text.
+    Lists are replaced wholesale, keeping the comments around them (see
+    :func:`_replace_list`).  Scalars written as ``${VAR}`` placeholders are
+    kept whenever the placeholder still resolves to the value being saved,
+    so env-supplied secrets are never written back in plain text.  Keys
+    missing from the file are appended to their mapping, below its last
+    entry but above the comment lines that follow the mapping.
     """
+    last_key = next(reversed(target), None)
     for key, value in source.items():
         current = target.get(key)
-        if isinstance(value, dict) and isinstance(current, dict):
+        if isinstance(value, dict) and isinstance(current, CommentedMap):
             _deep_update_yaml(current, value)
         elif isinstance(value, list):
-            new_seq = CommentedSeq(value)
-            if isinstance(current, CommentedSeq):
-                _transplant_seq_comments(current, new_seq)
-            target[key] = new_seq
+            _replace_list(target, key, value)
         elif not _placeholder_matches(current, value):
             target[key] = value
+    _keep_tail_below_appended_keys(target, last_key)
+
+
+def _keep_tail_below_appended_keys(target: CommentedMap, previous_last_key: Any) -> None:
+    """Keep the comment lines below a mapping there when keys were appended to it."""
+    if previous_last_key is None or not target:
+        return
+    last_key = next(reversed(target))
+    if last_key != previous_last_key and (tail := _take_tail_comment(target, previous_last_key)):
+        _put_tail_comment(target, last_key, tail)
 
 
 def _write_yaml(data: dict[str, Any], path: Path) -> None:
@@ -692,7 +780,8 @@ def _write_yaml(data: dict[str, Any], path: Path) -> None:
     to_write: Any = data
     if path.exists():
         existing = yaml_writer.load(path.read_text(encoding="utf-8"))
-        if isinstance(existing, dict):
+        if isinstance(existing, CommentedMap):
+            existing = _drop_legacy_keys(existing, yaml_writer)
             _deep_update_yaml(existing, data)
             to_write = existing
 
