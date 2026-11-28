@@ -403,7 +403,9 @@ With `notifications.suppress_low_stock_alerts: true`, variants at or below the l
 
 #### State
 
-All modes share the state file `.seen_variants.json` (location configurable via `STATE_FILE`), which survives restarts; delete it to start over. Variants that sold out or stopped matching are forgotten after `notifications.state_retention_days` (default `30`, `0` = never), so if they reappear later they count as `NEW` again. Variants that are still in the results are never forgotten. If the state file can't be written, the alerter logs an error and keeps the state in memory until the next restart.
+All modes share the state file `.seen_variants.json` (location configurable via `STATE_FILE`), which survives restarts; delete it to start over. Variants that sold out or stopped matching are forgotten after `notifications.state_retention_days` (default `30`, `0` = never), so if they reappear later they count as `NEW` again. Variants that are still in the results are never forgotten.
+
+If the state file can't be written, the alerter logs an error and keeps the state in memory until the next restart. If it can't be read, or is corrupt, the state from the previous check is used instead. Right after a start there is no previous check: a corrupt file is then replaced with a fresh one, and an unreadable file makes the check fail with an error rather than re-sending every deal as new.
 
 #### Notification Triggers settings
 
@@ -610,6 +612,8 @@ python -m pytest tests/ -v                                      # unit tests (of
 python -m ruff check src/ tests/
 python -m pytest tests/test_e2e_html_preview.py -m e2e -v       # live Uniqlo API checks
 ```
+
+The settings-page script tests run the page's JavaScript in [Node.js](https://nodejs.org/) and are skipped when `node` isn't installed.
 
 ### How it works
 

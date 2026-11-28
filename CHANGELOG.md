@@ -15,6 +15,9 @@ All notable changes to the [Uniqlo Sales Alerter](https://github.com/kequach/uni
 - **Watched or ignored entries without a product ID matched every product** — e.g. a Watch link for a URL that isn't a product page made *every* product "watched". Such entries are now skipped with a warning, and Watch links always store the product ID.
 - **False `RESTOCKED` tags after a failed stock lookup** — when a product's stock couldn't be fetched, its variants were recorded as sold out and tagged `RESTOCKED` on the next check. The last known stock level is now kept.
 - **Auto-save in the settings page also saved (or discarded) unrelated edits** — adding or removing a watched variant, ignored product or keyword sent the whole form. Now only those lists are saved; other fields still need **Save & Reload**.
+- **Pants and shoe sizes couldn't be changed in the settings page** — sizes added or removed after the page loaded were not saved, and the chips shown no longer matched the saved sizes.
+- **Comments in `config.yaml` lost on save** — emptying a list (e.g. unwatching the last variant or removing the last keyword) deleted the comments below it, up to the next section's header. Keys added when an older or minimal config is saved no longer end up below the next section's comments either.
+- **Legacy `watched_urls` / `FILTER_WATCHED_URLS` multiplied watched variants** — every start or save added another copy of each URL, and an unwatched variant came back. The legacy key is now migrated once and removed from `config.yaml`, and URLs of variants that are already watched are skipped.
 - **`--config` was ignored** — the flag now works (it sets the new `CONFIG_FILE` env var).
 - **A read-only `config.yaml` crashed startup** — for example the README's `:ro` Docker preview. The alerter now logs a warning and runs with the loaded settings; saving from the web UI reports a clear error.
 - **`${VAR}` placeholders were replaced by the secret on save** — placeholders in `config.yaml` are now kept as long as they still resolve to the saved value, so secrets supplied through env vars are no longer written to disk in plain text.
@@ -31,7 +34,7 @@ All notable changes to the [Uniqlo Sales Alerter](https://github.com/kequach/uni
 - **Faster checks** — listing pages are fetched in parallel once the first page reveals the total (the listing fetch is 2–5× faster), and a failed page no longer drops every page after it. Change detection indexes the saved state instead of scanning it for every variant (about 50× faster with thousands of known variants), and metadata lookups run in parallel.
 - **Web UI available immediately** — the startup check runs in the background instead of delaying server start.
 - **Notification channels send in parallel**, so a long Telegram batch no longer delays the email. Failures with a known cause (SMTP errors, a rejected bot token) are logged on one line instead of with a traceback.
-- **Unreadable or unwritable state file** — change detection carries on from memory (with an error in the log) instead of failing the check.
+- **Unreadable or unwritable state file** — if the state file can't be written, change detection carries on from memory until the next restart (it used to be forgotten on every settings save, re-sending deals as new); if it can't be read or is corrupt, the previous check's state is used. When it can't be read on the first check after a start, that check is skipped (with an error in the log) instead of re-sending every deal as new and overwriting the history.
 - **Quieter logs** — "Email disabled because …" is only logged, as a warning, when email is enabled but misconfigured.
 - **`CONFIG_FILE` env var** — points the alerter at a config file outside the working directory (same as `--config`).
 
@@ -46,7 +49,7 @@ All notable changes to the [Uniqlo Sales Alerter](https://github.com/kequach/uni
 - **Settings page and report CSS moved to package data** (`static/settings.html`, `static/report.css`) instead of Python strings.
 - **Removed the retired v3 code paths** — v3 normalisation, L2-only stock enrichment, `colorCode` URL building and the `stock_api`/`url_style` capabilities.
 - **Stricter linting** — ruff now also enforces the bugbear, pyupgrade, simplify and Ruff-specific rule sets; the Docker build context excludes agent/CI files and local config.
-- **Tests**: config persistence and comment preservation, browser actions with real persistence, runtime coordination, the CLI, enrichment and the settings page are now covered, and an e2e probe checks every storefront's listing API (it would have caught the PH/TH retirement).
+- **Tests**: config persistence and comment preservation, browser actions with real persistence, runtime coordination, the CLI, enrichment, the settings page (including its JavaScript, run in Node.js) are now covered, and an e2e probe checks every storefront's listing and stock APIs (it would have caught the PH/TH retirement).
 
 ---
 

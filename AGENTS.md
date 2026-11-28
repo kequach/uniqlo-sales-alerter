@@ -47,6 +47,10 @@ apply to the whole repository.
   still parsed for existing configs.
 - Change config through `Runtime.update_config()` / `Runtime.reload()` (atomic
   under the config lock); never mutate the active config in place.
+- State that must outlive a config reload (the `all_then_new` catch-up flag,
+  the in-memory state fallback) lives in `CheckerMemory`, which the runtime
+  hands from each sale checker to its replacement. Don't copy such flags
+  between checkers.
 - The settings page is `static/settings.html`; escape every dynamic value with
   `esc()` / `safeUrl()` before inserting it as HTML.
 - Keep email, Telegram, console, and HTML report notifications aligned in data,
@@ -74,6 +78,9 @@ apply to the whole repository.
   from stock verification and watched-product fetching.
 - Tests never touch the real config or state: the autouse `isolated_paths`
   fixture points `CONFIG_FILE` and `STATE_FILE` at a per-test temp dir.
+- Settings-page JavaScript is tested by running the real page in Node against
+  a minimal DOM stub (`_run_page_script` in `tests/test_settings_ui.py`, with
+  `tests/settings_page_harness.js`); those tests skip when Node.js is missing.
 - Prefer behavior-oriented tests that exercise real normalization, filtering,
   notification, URL, and config behavior. Mock external network/service
   boundaries, but do not mock away the logic the test is meant to prove.
