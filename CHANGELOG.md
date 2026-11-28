@@ -4,6 +4,52 @@ All notable changes to the [Uniqlo Sales Alerter](https://github.com/kequach/uni
 
 ---
 
+## v1.7.0 — 2026-11-28
+
+### Fixed
+
+- **Philippines and Thailand deals restored** — Uniqlo retired the v3 listing API for PH and TH (it now answers 404), so the Philippines returned no deals at all and Thailand only its ~60 limited-offer items. Both now use the v5 API like Indonesia, Vietnam and Malaysia: full prices and discount percentages, real stock verification (sold-out sizes are dropped; low-stock badges and `RESTOCKED` tags work), and standard `colorDisplayCode`/`sizeDisplayCode` product links. Watched variants saved with the old `colorCode`/`sizeCode` URLs keep working.
+- **Script injection via the settings page** — names, IDs, URLs and keywords in the watched/ignored lists and chips were inserted as raw HTML, so a crafted action link such as `/actions/watch/…?name=<script>…` could run script on `/settings`. All values are now escaped and only `http(s)` links are rendered.
+- **Config changes could overwrite each other** — edits from the settings page and the Watch/Ignore/Unwatch links are now applied one at a time, so two quick clicks no longer lose one of the changes. A reload also no longer cuts off a sale check that is still running.
+- **`all_then_new` re-sent every deal after saving settings** — the "all current deals" batch is now sent once per process start, as documented, instead of after every config reload (including each Watch/Ignore click).
+- **Watched or ignored entries without a product ID matched every product** — e.g. a Watch link for a URL that isn't a product page made *every* product "watched". Such entries are now skipped with a warning, and Watch links always store the product ID.
+- **False `RESTOCKED` tags after a failed stock lookup** — when a product's stock couldn't be fetched, its variants were recorded as sold out and tagged `RESTOCKED` on the next check. The last known stock level is now kept.
+- **Auto-save in the settings page also saved (or discarded) unrelated edits** — adding or removing a watched variant, ignored product or keyword sent the whole form. Now only those lists are saved; other fields still need **Save & Reload**.
+- **`--config` was ignored** — the flag now works (it sets the new `CONFIG_FILE` env var).
+- **A read-only `config.yaml` crashed startup** — for example the README's `:ro` Docker preview. The alerter now logs a warning and runs with the loaded settings; saving from the web UI reports a clear error.
+- **`${VAR}` placeholders were replaced by the secret on save** — placeholders in `config.yaml` are now kept as long as they still resolve to the saved value, so secrets supplied through env vars are no longer written to disk in plain text.
+- **Duplicate scheduled times crashed the scheduler** — times are now normalised (`8:00` → `08:00`) and de-duplicated. Unquoted quiet-hours times (`start: 1:00`) are accepted too.
+- **Telegram** — flood-control responses are retried after the advised delay instead of dropping the message, and an invalid bot token produces one clear error instead of one per deal.
+- **A cancelled stock lookup could fail the whole check** — the cancellation leaked into the deal list in place of the product; the product now keeps its listing data, like any other failed lookup.
+- **Docker healthcheck ignored `PORT`** — containers started with a custom `PORT` were reported unhealthy; the healthcheck now probes the configured port.
+- **Hand-configured countries** — a `country` that isn't in the settings dropdown is now shown as "Custom" instead of being replaced when the form is saved.
+- **HTML report** — colour names and size labels are escaped, and reports are written to `./reports` (the default used to resolve inside `site-packages` for non-editable installs).
+- **API** — `/docs` shows the real version (was `0.1.0`), and `total_products_scanned` in `/api/v1/sales` now includes watched products fetched outside the sale feed.
+
+### Improvements
+
+- **Faster checks** — listing pages are fetched in parallel once the first page reveals the total (the listing fetch is 2–5× faster), and a failed page no longer drops every page after it. Change detection indexes the saved state instead of scanning it for every variant (about 50× faster with thousands of known variants), and metadata lookups run in parallel.
+- **Web UI available immediately** — the startup check runs in the background instead of delaying server start.
+- **Notification channels send in parallel**, so a long Telegram batch no longer delays the email. Failures with a known cause (SMTP errors, a rejected bot token) are logged on one line instead of with a traceback.
+- **Unreadable or unwritable state file** — change detection carries on from memory (with an error in the log) instead of failing the check.
+- **Quieter logs** — "Email disabled because …" is only logged, as a warning, when email is enabled but misconfigured.
+- **`CONFIG_FILE` env var** — points the alerter at a config file outside the working directory (same as `--config`).
+
+### Docs
+
+- **README**: rewrote *How notifications are triggered* to match the actual state, tag and alert-category behaviour, documented `CONFIG_FILE`, `STATE_FILE`, `NOTIFY_STATE_RETENTION_DAYS`, `${VAR}` placeholders, `--config` and `/api/v1/products/{id}/verify`, corrected the env-var and preview descriptions, and refreshed the project structure.
+- **config.yaml**: restored the `state_retention_days` comment and documented `${VAR}` placeholders.
+
+### Refactoring
+
+- **`Runtime`** (`runtime.py`) owns the active config, the scheduler and the locks that coordinate checks, reloads and config edits; routes depend on it directly instead of importing `main` lazily.
+- **Settings page and report CSS moved to package data** (`static/settings.html`, `static/report.css`) instead of Python strings.
+- **Removed the retired v3 code paths** — v3 normalisation, L2-only stock enrichment, `colorCode` URL building and the `stock_api`/`url_style` capabilities.
+- **Stricter linting** — ruff now also enforces the bugbear, pyupgrade, simplify and Ruff-specific rule sets; the Docker build context excludes agent/CI files and local config.
+- **Tests**: config persistence and comment preservation, browser actions with real persistence, runtime coordination, the CLI, enrichment and the settings page are now covered, and an e2e probe checks every storefront's listing API (it would have caught the PH/TH retirement).
+
+---
+
 ## v1.6.0 — 2026-08-21
 
 ### New features

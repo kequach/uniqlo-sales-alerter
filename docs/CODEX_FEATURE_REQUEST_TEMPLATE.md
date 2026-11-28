@@ -51,7 +51,7 @@ Token mode:
 Important constraints:
 - Follow AGENTS.md and docs/CODEX_WORKFLOW.md.
 - Keep the implementation narrow and consistent with existing Python, FastAPI,
-  Pydantic, httpx, notification, config, and pytest patterns.
+  Pydantic, curl_cffi, notification, config, and pytest patterns.
 - Do not add browser automation, scraping outside the existing API approach,
   new notification providers, new persistence formats, new services, new
   dependencies, MCP, A2A, or extra agents unless you explain why and ask first.

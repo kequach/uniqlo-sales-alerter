@@ -21,11 +21,11 @@ Topology contract:
   verification already run. If live e2e is needed but missing, flag it clearly.
 
 Primary concerns:
-1. Uniqlo API behavior: endpoint selection, pagination, v3/v5 normalization,
+1. Uniqlo API behavior: listing sources and flag codes, pagination,
    stock verification, L2 enrichment, sale_paths, rate-limit behavior, and
    product URL construction.
 2. CountryCapabilities: no hardcoded country checks, correct
-   listing_sources/stock_api/url_style combinations, and e2e representative
+   listing_sources combinations, SUPPORTED_COUNTRIES, and e2e representative
    coverage when a new combination is introduced.
 3. Notifications: email, Telegram, console, and HTML report stay aligned in
    price display, reason tags, action buttons, settings links, watched state,
@@ -42,7 +42,7 @@ Primary concerns:
    construction changes. Integration-sensitive tests should not mock away the
    API, stock, URL, notification, config, or state path that changed.
 
-Flag anything that could silently reduce sale coverage, drop PH/TH/SG products,
+Flag anything that could silently reduce sale coverage, drop a country's products,
 send misleading notifications, expose secrets, break Docker deployment, or make
 config files harder to preserve through the settings UI.
 

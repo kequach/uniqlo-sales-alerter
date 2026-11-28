@@ -118,6 +118,7 @@ notifications:
 
   # Preview modes — local previews alongside real channels.
   # Also available via CLI: --preview-cli / --preview-html
+  # HTML reports are saved to ./reports and opened in the browser.
   preview_cli: false
   preview_html: true
 
@@ -149,8 +150,16 @@ notifications:
   - new
   - new_variant
   - price_drop
+
+  # How long to remember variants that sold out or stopped matching
+  # (days).  Once forgotten, a reappearing variant counts as "new"
+  # again.  Variants still in the results are never forgotten.
+  # Set to 0 to keep the history forever.
   state_retention_days: 30
 
+  # Secrets can reference environment variables, e.g.
+  #   bot_token: "${TELEGRAM_BOT_TOKEN}"
+  # The placeholder is kept when settings are saved from the web UI.
   channels:
     telegram:
       enabled: false

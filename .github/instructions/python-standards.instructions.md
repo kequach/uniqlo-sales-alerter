@@ -13,8 +13,12 @@ applyTo: "src/**/*.py"
 
 ## Constants
 
-- Extract magic strings and numbers into module-level constants (e.g. `_STOCK_OUT`, `_DEFAULT_PRICE_GROUP`, `_SMTP_TIMEOUT`).
+- Extract magic strings and numbers into module-level constants (e.g. `_SMTP_TIMEOUT`, `_MAX_STOCK_CONCURRENCY`). A value shared across modules gets one public definition (e.g. `DEFAULT_PRICE_GROUP` in `models/products.py`), never a copy per module.
 - Use `frozenset` for immutable sets of valid values.
+
+## Lint
+
+- `ruff` enforces pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify and ruff-specific rules (`select` in `pyproject.toml`). Fix findings instead of silencing them; a necessary `noqa` names the rule and says why.
 
 ## Documentation
 
@@ -30,7 +34,9 @@ applyTo: "src/**/*.py"
 ## Error handling
 
 - Prefer specific exception types over bare `except Exception`.
-- When a missing optional dependency is detected, be consistent: log and return (like Telegram) or raise with a clear message (like email). Don't mix approaches for the same severity.
+- Notification libraries (python-telegram-bot, aiosmtplib) are hard dependencies: import them at module level, without `ImportError` fallbacks.
+- A notification channel that fails for a known reason raises `NotificationError` with a clear diagnosis (the dispatcher logs it on one line); unexpected exceptions propagate and are logged with a traceback.
+- Broad `except Exception` is only for isolation boundaries (background jobs, one channel among many, the settings API's JSON errors) and needs a comment saying why.
 
 ## Pydantic models
 

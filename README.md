@@ -83,7 +83,7 @@ docker run -d \
 <details>
 <summary><strong>Docker with env vars only</strong></summary>
 
-Skip the config file and pass everything as `-e` flags. Env vars are persisted to `config.yaml` on first startup. Only values differing from defaults need to be set:
+Skip the config file and pass everything as `-e` flags. Env vars are applied on every startup and written to `config.yaml`. Only values differing from defaults need to be set:
 
 ```bash
 docker run -d \
@@ -134,6 +134,8 @@ Or [download the ZIP](https://github.com/kequach/uniqlo-sales-alerter/archive/re
 ## Configuration
 
 You can configure things through the web UI, `config.yaml`, or [environment variables](#environment-variables). On startup, env vars get merged into `config.yaml` so all settings end up in one place. The [example config](config.yaml) has comments explaining every option.
+
+The config file is `./config.yaml` by default; point elsewhere with `--config PATH` or the `CONFIG_FILE` env var. Values in the file can reference environment variables as `${VAR}`. Such placeholders stay in the file when settings are saved, as long as they still resolve to the saved value, so secrets like `bot_token: "${TELEGRAM_BOT_TOKEN}"` are never written to disk in plain text.
 
 <details>
 <summary><strong>Supported countries</strong></summary>
@@ -191,7 +193,7 @@ A product matches if it has at least one in-stock size that matches any of your 
 
 ![Watched variants and ignored products in the settings UI](docs/img/variants.png)
 
-**Watched variants** let you monitor specific items (colour + size) even when they're not on sale. Paste a Uniqlo product URL in the web UI or add it to `config.yaml`. You'll be notified when a watched variant comes in stock, gets a new size, goes on sale, or has its discount change. Watched items appear with a **WATCHED** badge and bypass all filters.
+**Watched variants** let you monitor specific items (colour + size) even when they're not on sale. Paste a Uniqlo product URL in the web UI or add it to `config.yaml`. You'll be notified when a watched variant first shows up in stock, gets a new size, or its discount grows; enable the `restocked` / `price_rise` [alert categories](#change-tags-and-alert-categories) to also hear about restocks and price rises. Watched items appear with a **WATCHED** badge and bypass all filters.
 
 ```yaml
 filters:
@@ -207,7 +209,7 @@ filters:
     - id: "E483049-000"
 ```
 
-Product names and metadata are pulled from the API on startup.
+Product names and metadata are pulled from the API on startup and whenever the settings are saved.
 
 **Ignored keywords** let you filter out products by name. Any product whose name contains one of the specified words (case-insensitive substring match) is hidden from all results. Managed in the web UI with chip-style controls or directly in the config. Active ignored keywords are shown in every notification footer.
 
@@ -260,10 +262,12 @@ Known paths: `5855` (all), `5856` (men), `5857` (women), `5858` (kids).
 <details>
 <summary><strong>Environment variables</strong></summary>
 
-Every config option can be set via env vars for initial setup. On first startup they get merged into `config.yaml`; after that the YAML file is the source of truth.
+Every config option can be set via env vars. They are applied on every startup, override the values in `config.yaml`, and are written back to it. Changes made in the web UI take effect right away, but an env var wins again at the next restart, so remove the variable once you manage that setting in the UI.
 
 | Env variable | Type | Config equivalent |
 |---|---|---|
+| `CONFIG_FILE` | path | Location of `config.yaml` (default `./config.yaml`; same as `--config`) |
+| `STATE_FILE` | path | Location of the seen-variant state (default `./.seen_variants.json`) |
 | `UNIQLO_COUNTRY` | string | `uniqlo.country` |
 | `UNIQLO_CHECK_INTERVAL` | int | `uniqlo.check_interval_minutes` |
 | `SCHEDULED_CHECKS` | comma-separated | `uniqlo.scheduled_checks` |
@@ -288,6 +292,7 @@ Every config option can be set via env vars for initial setup. On first startup 
 | `PREVIEW_HTML` | true/false | `notifications.preview_html` |
 | `NOTIFY_LOW_STOCK_THRESHOLD` | int | `notifications.low_stock_threshold` |
 | `NOTIFY_SUPPRESS_LOW_STOCK_ALERTS` | true/false | `notifications.suppress_low_stock_alerts` |
+| `NOTIFY_STATE_RETENTION_DAYS` | int | `notifications.state_retention_days` |
 | `NOTIFY_ALERT_REASONS` | comma-separated | `notifications.alert_reasons` |
 | `TELEGRAM_ENABLED` | true/false | `notifications.channels.telegram.enabled` |
 | `TELEGRAM_BOT_TOKEN` | string | `notifications.channels.telegram.bot_token` |
@@ -360,59 +365,54 @@ notifications:
 
 | Mode | Config value | Behaviour |
 |------|-------------|-----------|
-| **All then new** *(default)* | `all_then_new` | Sends all deals on the first check, then only new/changed ones. |
-| **New deals only** | `new_deals` | Only new/changed deals, even across restarts (state is persisted). |
+| **All then new** *(default)* | `all_then_new` | The first check after a (re)start sends every matching deal; after that only deals with a change (see below). Saving settings doesn't repeat the full batch. |
+| **New deals only** | `new_deals` | Only deals with a change, also right after a restart. |
 | **Every check** | `every_check` | Sends all matching deals every time. Good for daily digests. |
 
-#### Variant key
+#### Change tags and alert categories
 
-Internally each purchasable variant has a unique key:
+Every check compares the matching deals with the state saved by earlier checks (see [State](#state)) and tags each colour+size variant with the reason it is reported:
 
-```
-product_id:color:size:discount%
-```
+| Tag | Alert category | When |
+|---|---|---|
+| `NEW` | `new` | The product has never been seen before |
+| `NEW VARIANT` | `new_variant` | A known product gains a new colour/size |
+| `PRICE DROP X% → Y%` | `price_drop` | The discount is higher than any seen before for that variant |
+| `PRICE RISE X% → Y%` | `price_rise` | The discount is lower than any seen before for that variant |
+| `RESTOCKED` | `restocked` | A sold-out or vanished variant is back, or a low-stock variant climbed back to normal stock |
 
-A deal is considered "new" when at least one of its variant keys is not in the seen-set. The seen-set is refreshed after every run — anything not currently in stock is evicted, which is the mechanism that lets restocks re-notify.
+Outside the catch-up batch, a deal is sent when at least one of its variants carries a tag from a category listed in `notifications.alert_reasons` (default: `new`, `new_variant`, `price_drop`). Tags from other categories still show on deals that are sent anyway. In `every_check` mode every matching deal is sent, tagged.
 
-Unknown-discount countries (US, CA, JP, KR, SG, PH, TH) substitute the literal `sale` for the percentage.
-
-When `notifications.suppress_low_stock_alerts: true`, variants currently below the low-stock threshold are **omitted** from the key set. They stay unseen, so they won't fire a "new deal" alert until the quantity climbs back above the threshold. This is useful when you don't want to be pinged every time an out-of-stock item restocks with only 2 units.
+Each variant is remembered as `product_id:color:size:discount%`, plus its last stock level (`in` / `low` / `oos`) and when it was last seen. Unknown-discount countries (US, CA, JP, KR, SG) use the literal `sale` instead of the percentage.
 
 #### Trigger matrix
 
-The matrix assumes the relevant reason is enabled in `notifications.alert_reasons`.
-
-| Event | Notification fired? |
+| Event | Notification with the default `alert_reasons`? |
 |---|---|
-| Item first seen (fresh process start or new variant appears) | Yes, unless `suppress_low_stock_alerts` is on and the variant is below the threshold |
-| New size or colour becomes available on an existing deal | Yes, same caveat as above |
-| Discount percentage changes (price change) | Yes |
-| Item leaves the sale feed or goes fully out of stock | Silent drop (no "gone" alert; all its keys are evicted) |
-| A single size goes out of stock (others remain) | Silent drop for that size |
-| Variant restocks after being out of stock, above threshold | Yes — reappears as a new deal |
-| Variant restocks after being out of stock, at or below threshold | Yes — unless `suppress_low_stock_alerts: true` |
-| Stock quantity changes but stays above the threshold | Never |
-| Variant quantity drops below threshold (no OOS) | Never — key is already in the seen-set |
-| Suppressed variant climbs back above the threshold | Yes — fires as a new deal |
+| Product seen for the first time | Yes — `NEW` |
+| New size or colour on a known product | Yes — `NEW VARIANT` |
+| Discount increases | Yes — `PRICE DROP` |
+| Discount decreases | Only if `price_rise` is enabled |
+| A size, or the whole product, sells out or leaves the results | Silent |
+| A sold-out or vanished variant comes back | Only if `restocked` is enabled |
+| A low-stock variant climbs above the threshold | Only if `restocked` is enabled |
+| Stock changes but stays above the threshold, or drops to low stock | Never |
+| A variant is at or below the threshold while `suppress_low_stock_alerts` is on | Deferred until it climbs above the threshold |
 
-#### State persistence
+With `notifications.suppress_low_stock_alerts: true`, variants at or below the low-stock threshold are kept out of the saved state and carry no tags, so they only alert once their quantity climbs above the threshold. That is useful when you don't want to be pinged every time an item restocks with only 2 units. Low-stock sizes still appear inside notifications that are sent for other reasons.
 
-- **`new_deals`** mode saves the seen-set to `.seen_variants.json` (path configurable via `STATE_FILE`). State survives container restarts. Delete the file to reset.
-- **`all_then_new`** mode keeps the seen-set in memory only. Every process restart fires one "all current deals" notification, then behaves like `new_deals` for the rest of that session.
-- **`every_check`** mode ignores the seen-set entirely — every run sends every matching deal.
+#### State
+
+All modes share the state file `.seen_variants.json` (location configurable via `STATE_FILE`), which survives restarts; delete it to start over. Variants that sold out or stopped matching are forgotten after `notifications.state_retention_days` (default `30`, `0` = never), so if they reappear later they count as `NEW` again. Variants that are still in the results are never forgotten. If the state file can't be written, the alerter logs an error and keeps the state in memory until the next restart.
 
 #### Notification Triggers settings
 
 The web UI's **Notification Triggers** section (between Schedule and General) exposes:
 
-- **Alert Categories** - checkboxes for `new`, `new_variant`, `restocked`, `price_drop`, and `price_rise`. By default, new items, new variants, and price drops trigger alerts; restocks and price rises are opt-in.
-
-- **Suppress Low-Stock Alerts** — toggles the `suppress_low_stock_alerts` flag described above. Off by default, so upgrades don't change existing behaviour. Turn it on when you want to stop being pinged about OOS items that restock with only a handful of units; the alert will fire again once the quantity climbs above the threshold.
+- **Alert Categories** — checkboxes for `new`, `new_variant`, `restocked`, `price_drop`, and `price_rise`. By default, new items, new variants, and price drops trigger alerts; restocks and price rises are opt-in.
+- **Suppress Low-Stock Alerts** — toggles the `suppress_low_stock_alerts` flag described above (off by default). Turn it on to stop being pinged about items that restock with only a handful of units; the alert fires once the quantity climbs above the threshold.
 - **Low-Stock Threshold** — integer, default `3`. A variant is considered low stock when its remaining quantity is at or below this number. When positive this setting is **authoritative** — it overrides the Uniqlo API's own `LOW_STOCK` flag, so a variant the API calls "low" at 50 units won't be badged (or suppressed) if you only care about ≤3. Set to `0` to disable the numeric comparison and fall back to the API's flag as the sole signal.
-
-#### Country caveat (PH / TH)
-
-Thailand and Philippines use Uniqlo's v3 API, whose v5 stock endpoint reports 100% out-of-stock even when items are clearly available. The stock call is skipped for these countries, but L2 variant data is still fetched to build accurate product URLs. Their storefronts also use a different URL format (`?colorCode=COL09&sizeCode=SMA003` instead of the v5-style `colorDisplayCode`/`sizeDisplayCode`), which the alerter handles automatically via `CountryCapabilities.url_style`. OOS, restock, and low-stock transitions aren't detected, and the low-stock suppression toggle has no effect. Discount / size changes still trigger normally.
+- **State Retention (days)** — how long sold-out or no-longer-matching variants are remembered (see [State](#state)).
 
 ## Deployment
 
@@ -464,7 +464,7 @@ docker compose logs -f              # live logs
 docker compose down                 # stop and remove
 ```
 
-**Quick preview** (runs a single check and prints results to the terminal):
+**Quick preview** (starts the server with terminal output enabled; stop it with Ctrl+C once the first check has printed its deals):
 
 ```bash
 docker run --rm -p 8000:8000 \
@@ -473,7 +473,9 @@ docker run --rm -p 8000:8000 \
   python -m uniqlo_sales_alerter --preview-cli
 ```
 
-The state file (`.seen_variants.json`) is stored in the `alerter-state` named volume so it survives restarts. The image is available on [Docker Hub](https://hub.docker.com/r/kequach/uniqlo-sales-alerter) for `linux/amd64` and `linux/arm64`.
+With a read-only (`:ro`) config the alerter just logs that it can't write `config.yaml` and runs with the loaded settings; changes in the web UI can't be saved in that mode.
+
+The state file (`.seen_variants.json`) is stored in the `alerter-state` named volume so it survives restarts. The image is available on [Docker Hub](https://hub.docker.com/r/kequach/uniqlo-sales-alerter) for `linux/amd64` and `linux/arm64`. The container healthcheck probes `/health` on `$PORT` (default `8000`); if you change the port, set it via the `PORT` env var.
 
 </details>
 
@@ -542,14 +544,15 @@ sudo systemctl restart uniqlo-alerter  # restart
 
 ## Preview Modes
 
-Check what deals are available without sending any notifications:
+Preview the deals locally, in the terminal or as an HTML report:
 
 ```bash
 python -m uniqlo_sales_alerter --preview-cli    # terminal output
-python -m uniqlo_sales_alerter --preview-html   # HTML report in browser
+python -m uniqlo_sales_alerter --preview-html   # HTML report in browser (saved to ./reports)
+python -m uniqlo_sales_alerter --config ~/alerter/config.yaml   # use another config file
 ```
 
-You can also keep previews enabled alongside notifications in the web UI or `config.yaml`.
+The preview flags start the server as usual and add the preview channel *alongside* any configured channels: if email or Telegram is enabled, they still send. Like their env var equivalents (`PREVIEW_CLI` / `PREVIEW_HTML`), the flags are written to `config.yaml` at startup. You can also toggle previews in the web UI or `config.yaml`.
 
 ![HTML preview report](docs/img/html_preview.png)
 
@@ -591,39 +594,48 @@ Swagger UI is at `/docs`.
 | `GET` | `/settings` | Web UI (HTML) |
 | `GET` | `/api/v1/sales` | Latest results (filterable by `gender`, `min_discount`) |
 | `POST` | `/api/v1/sales/check` | Trigger an immediate check |
-| `GET` | `/api/v1/products/{id}` | Look up a product |
+| `GET` | `/api/v1/products/{id}` | Look up a product in the latest results |
+| `GET` | `/api/v1/products/{id}/verify` | Check a product ID exists in the Uniqlo catalogue |
 | `GET` | `/api/v1/config` | Current config (secrets redacted) |
-| `PUT` | `/api/v1/config` | Update config (save & reload) |
+| `PUT` | `/api/v1/config` | Update config (save & reload; redacted `***` secrets are kept) |
 | `GET` | `/actions/ignore/{id}` | Ignore a product |
 | `GET` | `/actions/watch/{id}` | Watch a variant |
-| `GET` | `/actions/unwatch/{id}` | Unwatch a product |
+| `GET` | `/actions/unwatch/{id}` | Unwatch a variant (all variants of the product without `color`/`size`) |
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests/ -v
+python -m pytest tests/ -v                                      # unit tests (offline)
 python -m ruff check src/ tests/
+python -m pytest tests/test_e2e_html_preview.py -m e2e -v       # live Uniqlo API checks
 ```
 
 ### How it works
 
-The server uses Uniqlo's internal Commerce API (the same one their website uses). On each check it queries multiple API versions and flag codes in parallel, deduplicates the results, applies your filters, checks real-time stock for each variant, and builds direct URLs to purchasable items. A state file tracks which variants you've already seen so you only get notified about new stuff.
+The server uses Uniqlo's internal Commerce API (the same one their website uses). On each check it queries the country's sale listings (the `discount` and/or `limitedOffer` flags, plus Singapore's sale paths) in parallel, deduplicates the results, applies your filters, checks real-time stock for each variant, and builds direct URLs to purchasable items. A state file tracks which variants you've already seen, and at which price and stock level, so you only get notified about changes.
 
 ### Project structure
 
 ```
 src/uniqlo_sales_alerter/
-├── __main__.py              # CLI entry-point
-├── main.py                  # FastAPI app, scheduler
-├── config.py                # YAML + env var config loading
-├── settings_ui.py           # Web UI settings page
-├── api/routes.py            # REST endpoints
+├── __main__.py              # CLI entry point
+├── main.py                  # FastAPI app and lifespan
+├── runtime.py               # Active config, scheduler, check/reload coordination
+├── config.py                # YAML + env var config, country capabilities
+├── settings_ui.py           # Renders the settings page
+├── static/                  # Settings page (HTML/CSS/JS) and report CSS
+├── api/routes.py            # REST endpoints and action links
 ├── clients/uniqlo.py        # Uniqlo Commerce API client
-├── models/products.py       # Pydantic models
-├── services/sale_checker.py # Filtering, caching, state tracking
+├── models/products.py       # API and sale-item models
+├── services/
+│   ├── sale_checker.py      # Check pipeline orchestration
+│   ├── filters.py           # Filter predicates
+│   ├── stock.py             # Real-time stock verification
+│   ├── state.py             # Seen-variant state and change tags
+│   └── enrichment.py        # Watched/ignored metadata lookup
 └── notifications/
-    ├── base.py              # Notifier protocol
+    ├── base.py              # Notifier protocol and shared formatting
     ├── console.py           # CLI preview
     ├── html_report.py       # HTML preview
     ├── telegram.py          # Telegram channel

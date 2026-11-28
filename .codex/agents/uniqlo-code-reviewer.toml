@@ -10,7 +10,7 @@ looks plausible. Focus on concrete, actionable findings with file and line
 references whenever possible.
 
 Repository context:
-- Python 3.11+ app using FastAPI, httpx, Pydantic, APScheduler, pytest, and
+- Python 3.11+ app using FastAPI, curl_cffi, Pydantic, APScheduler, pytest, and
   Ruff.
 - Product rules, architecture constraints, and verification expectations live
   in AGENTS.md.

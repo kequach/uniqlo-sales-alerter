@@ -25,7 +25,7 @@ apply to the whole repository.
 - Update `CHANGELOG.md` under the current version from `pyproject.toml` for
   user-visible source changes. Do not invent a new version number.
 - When updating the changelog, update the current version header date to the
-  current date using `## vX.Y.Z - YYYY-MM-DD`.
+  current date using `## vX.Y.Z — YYYY-MM-DD`.
 - If fixing a bug introduced in the current unreleased version, edit the
   existing changelog entry for that feature instead of adding a new `Fixed`
   entry.
@@ -40,10 +40,15 @@ apply to the whole repository.
   discount as plain price.
 - `has_known_discount` is based on whether the item came from the sale feed,
   not on the `promo` field alone.
-- Stock behavior is controlled by `CountryCapabilities.stock_api`. Countries
-  with `stock_api="none"` skip the stock call but still fetch L2 data for URLs.
-- Product URL format is controlled by `CountryCapabilities.url_style`; use
-  `build_product_url` rather than rebuilding country-specific URLs manually.
+- Every country uses the v5 stock API. Items whose stock can't be fetched are
+  kept with their listing data and keep their last known stock level.
+- Product URLs are always `/{priceGroup}?colorDisplayCode=…&sizeDisplayCode=…`;
+  build them with `build_product_url`. Legacy `colorCode`/`sizeCode` URLs are
+  still parsed for existing configs.
+- Change config through `Runtime.update_config()` / `Runtime.reload()` (atomic
+  under the config lock); never mutate the active config in place.
+- The settings page is `static/settings.html`; escape every dynamic value with
+  `esc()` / `safeUrl()` before inserting it as HTML.
 - Keep email, Telegram, console, and HTML report notifications aligned in data,
   price logic, action buttons, and footer settings links.
 
@@ -67,15 +72,17 @@ apply to the whole repository.
 - Use `_make_email_cfg(**overrides)` for notification email config tests.
 - Use `noop_verify()` and `noop_watched_fetch()` to isolate sale-checker tests
   from stock verification and watched-product fetching.
-- Use `_mock_v3_empty()` from `test_uniqlo_client.py` for v3 endpoint mocks.
+- Tests never touch the real config or state: the autouse `isolated_paths`
+  fixture points `CONFIG_FILE` and `STATE_FILE` at a per-test temp dir.
 - Prefer behavior-oriented tests that exercise real normalization, filtering,
   notification, URL, and config behavior. Mock external network/service
   boundaries, but do not mock away the logic the test is meant to prove.
 - For `fetch_sale_products` tests, choose countries whose capabilities match
-  the endpoint under test: `de/de`, `id/en`, `th/en`, or `sg/en` with
+  the endpoint under test: `de/de`, `id/en`, or `sg/en` with
   `sale_paths`.
 - When adding countries, update e2e representatives only if the capabilities
-  introduce a new `listing_sources x stock_api x url_style` combination.
+  introduce a new `listing_sources` combination; always add new storefronts to
+  `SUPPORTED_COUNTRIES`, which the every-country e2e probe covers.
 - Parametrize when three or more tests follow the same pattern.
 
 ## Config And Settings

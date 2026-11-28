@@ -39,7 +39,7 @@ or release risk.
 
 ## 3. Implement Narrowly
 
-Follow existing Python, FastAPI, Pydantic, httpx, notification, config, and
+Follow existing Python, FastAPI, Pydantic, curl_cffi, notification, config, and
 test patterns. Keep changes close to the requested behavior. Do not add browser
 automation, scraping outside the existing API approach, new notification
 providers, new persistence formats, new network services, or new dependencies

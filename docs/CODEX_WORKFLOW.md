@@ -28,7 +28,7 @@ release quality.
      `explore -> propose -> apply -> archive`.
 
 4. **Implement Narrowly**
-   - Follow existing Python, FastAPI, Pydantic, httpx, notification, config,
+   - Follow existing Python, FastAPI, Pydantic, curl_cffi, notification, config,
      and pytest patterns.
    - Prefer small, reviewable changes over broad refactors.
    - Do not add browser automation, new notification providers, new persistence

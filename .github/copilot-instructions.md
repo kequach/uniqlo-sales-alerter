@@ -23,18 +23,20 @@ If any user-visible changes were made to source files in `src/` during this sess
   - `has_known_discount=False` — "Sale" label (limited countries, unknown discount)
   - `has_known_discount=True` and `discount_percentage == 0` — just the price, no label
 - **`has_known_discount`** is determined by whether the item came from the sale feed (`in_sale_feed`), not by the `promo` field.
-- **Stock verification**: Controlled by `CountryCapabilities.stock_api`. Countries with `stock_api="v5"` trust the stock data — items where all sizes are OOS are dropped. Countries with `stock_api="none"` (PH, TH) skip the stock call but still fetch L2 variant data for accurate product URLs; items are never dropped.
-- **Product URL style**: Controlled by `CountryCapabilities.url_style`. Countries with `url_style="display_code"` (default) use `/{priceGroup}?colorDisplayCode=XX&sizeDisplayCode=YYY`. Countries with `url_style="code"` (PH, TH) use `?colorCode=COLXX&sizeCode=SMAYYY` without a price-group path segment. `build_product_url` handles both.
+- **Stock verification**: Every country uses the v5 stock API (`StockVerifier`). Sizes without stock are dropped, and items without any in-stock size are dropped. When an item's stock can't be fetched it is kept with its listing data, and its last known stock level is preserved so no fake `RESTOCKED` tag appears.
+- **Product URLs**: Always `/{priceGroup}?colorDisplayCode=XX&sizeDisplayCode=YYY`, built with `build_product_url`. Legacy `colorCode`/`sizeCode` URLs (pre-1.7 PH/TH configs) are still parsed by `parse_variant_codes` / `parse_uniqlo_url`.
+- **Runtime**: Config changes go through `Runtime.update_config()` (atomic under the config lock) or `Runtime.reload()`; never mutate the active config in place. Checks run one at a time via `Runtime.run_check()`.
+- **Settings page**: Lives in `src/uniqlo_sales_alerter/static/settings.html` (package data). Escape every dynamic value with `esc()` / `safeUrl()` before inserting it as HTML.
 
 ## Validation for API and filtering changes
 
-When any code in `src/` is modified that touches **data retrieval** (`clients/uniqlo.py`, `fetch_sale_products`, `_fetch_page`, `_fetch_page_v3`, `_normalize_v3_product`), **stock verification** (`_verify_stock`, `_verify_one`, `_enrich_from_l2`, `_rebuild_from_l2`), **filtering** (`_apply_filters`, `_matching_sizes`, `CountryCapabilities`, `listing_sources`), or **URL construction** (`build_product_url`, `_build_variant_urls`), you **must** also run the e2e country sweep before finishing:
+When any code in `src/` is modified that touches **data retrieval** (`clients/uniqlo.py`, `fetch_sale_products`, `_fetch_all`, `_fetch_page`), **stock verification** (`StockVerifier`, `pick_in_stock_variant`), **filtering** (`apply_filters`, `matching_sizes`, `CountryCapabilities`, `listing_sources`, `SUPPORTED_COUNTRIES`), or **URL construction** (`build_product_url`, `build_variant_urls`), you **must** also run the e2e country sweep before finishing:
 
 ```
 python -m pytest tests/test_e2e_html_preview.py -m e2e -v --tb=short
 ```
 
-Fix any failures. These tests verify that every registered country returns real products, that PH/TH product counts are not silently truncated, and that generated product URLs use the correct format and point at resolvable products.
+Fix any failures. These tests verify that every supported storefront's listing API still returns products, that the pipeline works for each capability combination, and that generated product URLs use the correct format and point at resolvable products.
 
 ## Config and settings
 
