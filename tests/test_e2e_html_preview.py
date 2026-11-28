@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -27,7 +28,7 @@ from curl_cffi.requests.exceptions import RequestException as CurlRequestExcepti
 
 from uniqlo_sales_alerter.clients.uniqlo import _FLAG_SOURCE_PARAMS, UniqloClient
 from uniqlo_sales_alerter.config import SUPPORTED_COUNTRIES, AppConfig
-from uniqlo_sales_alerter.models.products import SaleItem
+from uniqlo_sales_alerter.models.products import AVAILABLE_STOCK_STATUSES, SaleItem, UniqloProduct
 from uniqlo_sales_alerter.notifications.html_report import (
     HtmlReportNotifier,
     _build_report,
@@ -37,6 +38,7 @@ from uniqlo_sales_alerter.services.sale_checker import SaleChecker
 
 _E2E_TIMEOUT = 30
 _BOT_MANAGER_STATUSES = frozenset({403, 429})
+_STOCK_SAMPLE_SIZE = 5
 
 
 def _api_reachable(country_code: str = "de", lang: str = "de") -> bool:
@@ -474,8 +476,10 @@ class TestCountrySweep:
 # ---------------------------------------------------------------------------
 
 
-async def _listing_total(client: UniqloClient, config: AppConfig, source: str) -> int:
-    """Return the listing total for one flag source, requesting a single item.
+async def _probe_listing(
+    client: UniqloClient, config: AppConfig, source: str, *, limit: int = 1,
+) -> dict[str, Any]:
+    """Return the ``result`` of one listing request (*limit* items) for a flag source.
 
     Skips (rather than fails) when Akamai's bot manager blocks the request —
     that says nothing about the endpoint itself, whereas a retired endpoint
@@ -485,7 +489,7 @@ async def _listing_total(client: UniqloClient, config: AppConfig, source: str) -
         resp = await client._request(
             config.base_url,
             params={
-                "offset": 0, "limit": 1, "httpFailure": "true",
+                "offset": 0, "limit": limit, "httpFailure": "true",
                 **_FLAG_SOURCE_PARAMS[source],
             },
             label=f"probe({config.uniqlo.country}, {source})",
@@ -499,31 +503,71 @@ async def _listing_total(client: UniqloClient, config: AppConfig, source: str) -
     assert data.get("status") == "ok", (
         f"{source} returned a non-ok status for {config.uniqlo.country}: {data}"
     )
-    return data["result"]["pagination"]["total"]
+    return data["result"]
+
+
+def _flag_sources(config: AppConfig) -> list[str]:
+    return [
+        source for source in config.capabilities.listing_sources
+        if source in _FLAG_SOURCE_PARAMS
+    ]
+
+
+def _has_purchasable_variant(l2s: list[dict[str, Any]], stock: dict[str, dict[str, Any]]) -> bool:
+    return any(
+        stock.get(l2.get("l2Id", ""), {}).get("statusCode") in AVAILABLE_STOCK_STATUSES
+        for l2 in l2s
+    )
 
 
 class TestEveryCountryListing:
-    """Every supported storefront's listing sources must still return products.
+    """Every supported storefront's listing and stock APIs must still work.
 
-    One single-item request per flag source and country is cheap enough to
-    cover all countries, and catches per-country API migrations (such as
-    Uniqlo retiring the v3 listing API for PH/TH) that the representative
-    sweep above cannot see.
+    A few small requests per country are cheap enough to cover all
+    countries, and catch per-country API migrations (such as Uniqlo
+    retiring the v3 listing API for PH/TH) that the representative sweep
+    above cannot see.
     """
 
     @pytest.mark.parametrize("country", list(SUPPORTED_COUNTRIES))
     async def test_listing_sources_return_products(self, country: str):
         config = AppConfig.model_validate({"uniqlo": {"country": country}})
-        sources = [
-            source for source in config.capabilities.listing_sources
-            if source in _FLAG_SOURCE_PARAMS
-        ]
         client = UniqloClient(config)
         try:
             totals = {
-                source: await _listing_total(client, config, source)
-                for source in sources
+                source: (await _probe_listing(client, config, source))["pagination"]["total"]
+                for source in _flag_sources(config)
             }
         finally:
             await client.aclose()
         assert sum(totals.values()) > 0, f"No sale products listed for {country}: {totals}"
+
+    @pytest.mark.parametrize("country", list(SUPPORTED_COUNTRIES))
+    async def test_stock_api_reports_purchasable_variants(self, country: str):
+        """Stock verification drops sold-out items, so a stock API reporting nothing
+        purchasable (or keyed by other IDs than the variants) would silently drop
+        every deal of the country.
+        """
+        config = AppConfig.model_validate({"uniqlo": {"country": country}})
+        client = UniqloClient(config)
+        answered = 0
+        try:
+            listing = await _probe_listing(
+                client, config, _flag_sources(config)[0], limit=_STOCK_SAMPLE_SIZE,
+            )
+            for item in listing["items"]:
+                product = UniqloProduct.model_validate(item)
+                l2s, stock = await asyncio.gather(
+                    client.fetch_product_l2s(product.product_id, product.price_group),
+                    client.fetch_variant_stock(product.product_id, product.price_group),
+                )
+                if not (l2s and stock):
+                    continue  # a failed lookup keeps the item, so it can't drop deals
+                answered += 1
+                if _has_purchasable_variant(l2s, stock):
+                    return
+        finally:
+            await client.aclose()
+        if not answered:
+            pytest.skip(f"No stock data for {country} (blocked or failed, see the log)")
+        pytest.fail(f"None of {answered} listed {country} products has a purchasable variant")
